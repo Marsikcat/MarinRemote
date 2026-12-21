@@ -224,6 +224,64 @@ def test_files_only_question_says_so(app):
     full.withdraw()
 
 
+def test_chat_invitation_and_inline_player_over_quic(app, window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+    from marinremote.host.watch import WatchService
+    from marinremote.ui.player import Player
+    from marinremote.ui.watch_window import WatchWindow
+
+    win, node, _, journal = window
+    win.core.services.append(WatchService(win.core))
+    guest = Settings(tmp_path / "guest")
+    other = Node(guest.secret_key, port=0, mode="lan", bind_host="127.0.0.1", lan=False)
+    other.start()
+    opened = []
+    monkeypatch.setattr(Player, "open", lambda self, url: opened.append((self, url)))
+    win.s.put("trusted", other.id, {"mode": "contact", "rights": ["view", "control"]})
+    chat = WatchWindow(guest, other, {"id": node.id, "relay": None, "addrs": [f"127.0.0.1:{node.port}"]})
+    chat.show()
+    try:
+        pump(app, lambda: win.dialogs)
+        [dialog] = win.dialogs.values()
+        assert list(dialog.boxes) == ["watch"] and dialog.remember.isHidden()
+        dialog._allow()
+        pump(app, lambda: chat.live and win.host_chats)
+        [host] = win.host_chats.values()
+        assert list(win.core.sessions.values())[0].rights == ["watch"]
+        url = "https://example.org/movie"
+        chat.edit.setText("Пора смотреть " + url)
+        chat.submit.click()
+        pump(app, lambda: host.messages.count() > 1)
+        [play] = [b for b in host.scroll.findChildren(QPushButton) if "Смотреть вместе" in b.text()]
+        play.click()
+        pump(app, lambda: chat.invite.isVisible())
+        assert chat.offer_url.text() == url and not opened
+        chat.accept.click()
+        pump(app, lambda: len(opened) == 2)
+        assert {obj for obj, _ in opened} == {chat.player, host.player}
+        assert all(u == url for _, u in opened)
+        chat.session.post({"t": "power", "action": "lock"})
+        pump(app, lambda: any(e["event"] == "violation" for e in journal.read()))
+        assert url not in str(journal.read())
+        host.room.stop()
+        pump(app, lambda: chat.room.active is None)
+        assert chat.live and chat.stage.currentIndex() == 0
+        chat.edit.setText(url + " https://example.org/2")
+        assert not chat.watch_now.isVisible()
+        chat.edit.setText(url)
+        assert chat.watch_now.isVisible()
+        chat.watch_now.click()
+        pump(app, lambda: host.invite.isVisible() and host.messages.count() == 3)
+        assert not chat.edit.text() and not chat.watch_now.isVisible()
+        host.cancel.click()
+        pump(app, lambda: not chat.invite.isVisible())
+        assert len(opened) == 2 and not host.room.active
+        chat.close()
+        pump(app, lambda: not win.host_chats and not win.core.sessions)
+    finally:
+        other.stop()
+
+
 def test_files_only_from_a_contact(app, window, tmp_path):
     """«Файлы» at a contact: one right asked for, the panels straight away; when the other PC ends it
     the panels stay with a strip saying so, and «Подключиться снова» brings its folders back."""

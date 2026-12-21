@@ -23,7 +23,7 @@ import nacl.exceptions
 import nacl.pwhash
 
 from .config import write_json
-from .protocol import clean_rights
+from .protocol import WATCH, clean_rights
 
 OPS = nacl.pwhash.argon2id.OPSLIMIT_MODERATE      # 3 passes
 MEM = nacl.pwhash.argon2id.MEMLIMIT_MODERATE      # 256 MiB: costly to guess on any hardware
@@ -219,6 +219,8 @@ def decide(settings, key, hello):
     if not settings["allow_incoming"]:
         return "reject", "off"
     record = (settings["trusted"] or {}).get(key)
+    if hello["want"] == [WATCH]:
+        return "ask", record
     if record and settings["unattended"]:
         rights = [r for r in clean_rights(record.get("rights")) if r in hello["want"]]
         if rights and record.get("mode") == "contact":

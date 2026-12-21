@@ -64,6 +64,9 @@ class HostEvents:
     def sessions_changed(self, sessions):
         pass
 
+    def watch_message(self, sid, msg):
+        pass
+
     def settings_changed(self):
         pass
 
@@ -220,7 +223,7 @@ class HostCore:
             if pair:
                 await self._paired(s, hello, rights, answer)
                 return False
-            mode = answer.get("remember")
+            mode = None if rights == [P.WATCH] else answer.get("remember")
             if mode in MODES:
                 # what it didn't ask for this time («Только файлы») stays as it was remembered
                 kept = [r for r in P.clean_rights((record or {}).get("rights")) if r not in hello["want"]]

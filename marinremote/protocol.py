@@ -20,14 +20,18 @@ MAX_LINE = 5 << 20                  # control messages (clipboard text, up to 1M
 STREAM_MAGIC = b"MRS1"
 MAX_HEADER = 4096
 
+# A chat is a separate, attended session. It is never offered by pairing or desktop defaults.
 RIGHTS = ("view", "control", "files", "clipboard")
+WATCH = "watch"
 RIGHT_NAMES = {
     "view": "Просмотр экрана",
     "control": "Управление мышью и клавиатурой",
     "files": "Передача файлов",
     "clipboard": "Общий буфер обмена",
+    WATCH: "Чат и совместный просмотр",
 }
 RIGHT_SHORT = {"view": "просмотр", "control": "управление", "files": "файлы", "clipboard": "буфер"}
+RIGHT_SHORT[WATCH] = "чат и кино"
 
 # what each message from the viewer needs; anything else (except the free ones) is unknown
 NEEDS = {
@@ -37,6 +41,7 @@ NEEDS = {
     "fs.roots": "files", "fs.list": "files", "fs.mkdir": "files", "fs.rename": "files",
     "fs.delete": "files", "get": "files", "put": "files", "put.end": "files", "xfer.cancel": "files",
     "power": "control",
+    "watch": WATCH,
 }
 FREE = {"ping", "bye"}
 
@@ -86,6 +91,8 @@ def clean_rights(value):
     """Known rights, in the canonical order, from whatever came in."""
     if not isinstance(value, (list, tuple, set)):
         return []
+    if WATCH in value:
+        return [WATCH] if len(value) == 1 else []
     return [r for r in RIGHTS if r in value]
 
 
@@ -106,12 +113,15 @@ def check_hello(msg):
         raise ValueError("protocol")
     if msg.get("proto") != PROTO:
         raise ValueError("version")
+    want = clean_rights(msg.get("want"))
+    if isinstance(msg.get("want"), list) and WATCH in msg["want"] and (not want or msg.get("pair")):
+        raise ValueError("protocol")
     password = msg.get("password")
     resume = msg.get("resume")
     return {
         "pair": _check_pair(msg.get("pair")),
         "name": clean_text(msg.get("name"), 64) or "Без имени",
-        "want": clean_rights(msg.get("want")),
+        "want": want,
         "password": password if isinstance(password, str) and 0 < len(password) <= 256 else None,
         "resume": resume if isinstance(resume, str) and 0 < len(resume) <= 128 else None,
         "remember": msg.get("remember") is True,

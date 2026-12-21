@@ -3,6 +3,7 @@ The main window: this PC (its code, who is connected), connecting to another PC 
 contacts, PCs on the LAN), who may come in without asking, and the journal.
 """
 
+from html import escape
 import os
 import threading
 
@@ -17,8 +18,9 @@ from .. import auth, updater
 from ..codes import fingerprint, make_code, make_link, parse_code, pretty, relay_label
 from ..config import DISCOVERY_PORT, INSTANCE, PEER_PORT, VERSION
 from ..host.fs import drive_roots
+from ..host.watch import WatchService
 from ..hotkeys import KillHotkey, Recorder, describe
-from ..protocol import RIGHT_NAMES, RIGHTS, describe_rights
+from ..protocol import RIGHT_NAMES, RIGHTS, WATCH, describe_rights
 from ..system import autostart_enabled, is_elevated, open_firewall, set_autostart
 from . import icons
 from .approve import ApproveDialog
@@ -28,10 +30,12 @@ from .overlay import Indicators, control_button
 from .pair import PairDialog
 from .session_window import SessionWindow
 from .theme import GREEN, YELLOW, mono_font, style_window
+from .watch_window import WatchWindow
 from .widgets import button, card, clear_layout, dot, hbox, label, note, switch_row
 
 _jobs = set()
 FILES_TIP = "Только файлы: без картинки экрана и управления — тот ПК увидит, что просят лишь файлы"
+CHAT_TIP = "Чат и совместный просмотр видео без доступа к рабочему столу"
 
 
 class _Job(QObject):
@@ -103,6 +107,8 @@ class MainWindow(QMainWindow):
         self.dialogs = {}                 # request id -> ApproveDialog
         self.viewers = {}                 # remote key -> SessionWindow
         self.file_windows = {}            # remote key -> FilesWindow («Только файлы»)
+        self.chats = {}                   # outgoing, by peer key
+        self.host_chats = {}              # incoming, by session id
         self._tray_told = False
         self._tray_click = None           # what a click on the tray's next message opens
         self.update_info = None
@@ -148,6 +154,7 @@ class MainWindow(QMainWindow):
         approver.asked.connect(self._ask)
         approver.withdrawn.connect(self._withdraw)
         bridge.sessions.connect(self._on_sessions)
+        bridge.watch.connect(self._watch_message)
         bridge.settings.connect(self._refresh_access)
         bridge.settings.connect(self._refresh_contacts)
         bridge.journal.connect(self._journal_add)
@@ -392,11 +399,12 @@ class MainWindow(QMainWindow):
 
     def _on_sessions(self, sessions):
         self.sessions = sessions
+        self._watch_sessions(sessions)
         clear_layout(self.sessions_box)
         if not sessions:
             self.sessions_box.addWidget(label("Никто не подключён.", "muted"))
         for s in sessions:
-            text = label(f"<b>{s['name']}</b> · {s['fp']} · {describe_rights(s['rights'])}"
+            text = label(f"<b>{escape(s['name'])}</b> · {s['fp']} · {describe_rights(s['rights'])}"
                          f" · {'через ретранслятор' if s.get('via_relay') else 'напрямую'}")
             buttons = [b for b in (control_button(s, self.core.set_rights),
                                    button("Отключить", "danger", lambda _=False, sid=s["sid"]: self.core.disconnect(sid)))
@@ -405,7 +413,7 @@ class MainWindow(QMainWindow):
         self.kill_hint.setText(f"Разорвать все сеансы сразу, где бы ни был фокус: "
                                f"<b>{describe(self.s['kill_hotkey'])}</b>.")
         self.kill_hint.setTextFormat(Qt.RichText)
-        self.indicators.update(sessions)
+        self.indicators.update([s for s in sessions if s["rights"] != [WATCH]])
         active = bool(sessions)
         self.tray.setIcon(icons.app_icon(active))
         self.setWindowIcon(icons.app_icon(active))
@@ -459,7 +467,10 @@ class MainWindow(QMainWindow):
         self.code_edit.setFont(mono_font(11))
         self.code_edit.returnPressed.connect(self._connect_code)
         cl.addWidget(hbox(self.code_edit, button("Подключиться", None, lambda: self._connect_code()),
+                          button("Чат и кино", "secondary", lambda: self._connect_code(chat=True), tip=CHAT_TIP),
                           button("Только файлы", "secondary", lambda: self._connect_code(files=True), tip=FILES_TIP)))
+        cl.addWidget(label("Чтобы смотреть вместе, откройте «Чат и кино» и отправьте ссылку на видео.",
+                           "hint", wrap=True))
         self.code_error = label("", "error", wrap=True)
         self.code_error.hide()
         cl.addWidget(self.code_error)
@@ -499,7 +510,7 @@ class MainWindow(QMainWindow):
     def _want_changed(self):
         self.s.set("want_rights", [r for r, cb in self.want_boxes.items() if cb.isChecked()])
 
-    def _connect_code(self, files=False):
+    def _connect_code(self, files=False, chat=False):
         self.code_error.hide()
         try:
             target = parse_code(self.code_edit.text())
@@ -515,7 +526,10 @@ class MainWindow(QMainWindow):
         if contact:
             target["name"] = contact.get("name")
             target["addrs"] = contact.get("addrs") or []
-        self.open_session(target, self.password_edit.text(), files=files)
+        if chat:
+            self.open_chat(target)
+        else:
+            self.open_session(target, self.password_edit.text(), files=files)
         self.code_edit.clear()
         self.password_edit.clear()
 
@@ -535,6 +549,7 @@ class MainWindow(QMainWindow):
             return
         target.setdefault("addrs", [])
         win = SessionWindow(self.s, self.node, target, want, password=password or None)
+        win.chat_requested.connect(self.open_chat)
         win.finished.connect(self._viewer_closed)
         self.viewers[target["id"]] = win
         win.show()
@@ -565,6 +580,48 @@ class MainWindow(QMainWindow):
         self.file_windows.pop(key, None)
         self._refresh_contacts()
 
+    def open_chat(self, target):
+        key = target["id"]
+        win = next((w for w in self.host_chats.values() if w.key == key), None) or self.chats.get(key)
+        if win is not None and win.session and win.session.state == "closed":
+            win.close()
+            win = None
+        if win is None:
+            win = WatchWindow(self.s, self.node, target)
+            win.finished.connect(lambda k: self.chats.pop(k, None))
+            self.chats[key] = win
+        if win.isMinimized():
+            win.showNormal()
+        else:
+            win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _watch_sessions(self, sessions):
+        active = {s["sid"]: s for s in sessions if s["rights"] == [WATCH]}
+        for sid in set(self.host_chats) - active.keys():
+            win = self.host_chats.pop(sid)
+            win.live = False
+            win.close()
+        for sid in active.keys() - self.host_chats.keys():
+            service = next((s for s in self.core.services if isinstance(s, WatchService)), None)
+            if service is None:
+                self.core.disconnect(sid)
+                continue
+            peer = active[sid]
+            win = WatchWindow(self.s, self.node, {"name": peer["name"], "id": peer["key"]},
+                              service=service, sid=sid)
+            win.finished.connect(lambda k: self.host_chats.pop(k, None))
+            self.host_chats[sid] = win
+            win.show()
+            win.raise_()
+            win.activateWindow()
+
+    def _watch_message(self, sid, msg):
+        if sid in self.host_chats:
+            rtt = next((s.get("rtt") for s in self.sessions if s["sid"] == sid), None)
+            self.host_chats[sid].receive(msg, rtt)
+
     def _refresh_contacts(self):
         lan = self.node.discovered()
         contacts = dict(self.s["contacts"] or {})
@@ -581,7 +638,9 @@ class MainWindow(QMainWindow):
             files = button("Файлы", "small", lambda _=False, k=key: self._connect_contact(k, files=True),
                            tip=FILES_TIP)
             go = button("Подключиться", "small", lambda _=False, k=key: self._connect_contact(k))
-            self.contacts_box.addWidget(row(dot(GREEN if here else "#80848e", 8), text, files, go, more,
+            chat = button("Чат и кино", "small", lambda _=False, k=key, v=c: self.open_chat(
+                {"id": k, "name": v.get("name"), "addrs": v.get("addrs", []), "relay": v.get("relay")}), tip=CHAT_TIP)
+            self.contacts_box.addWidget(row(dot(GREEN if here else "#80848e", 8), text, chat, files, go, more,
                                             stretch_at=1))
         clear_layout(self.lan_box)
         others = {k: v for k, v in lan.items() if k not in contacts}
@@ -597,7 +656,9 @@ class MainWindow(QMainWindow):
             files = button("Файлы", "small",
                            lambda _=False, k=key, n=v["name"]: self.open_files({"id": k, "relay": None, "name": n}),
                            tip=FILES_TIP)
-            self.lan_box.addWidget(row(dot(GREEN, 8), text, link, files, go, stretch_at=1))
+            chat = button("Чат и кино", "small", lambda _=False, k=key, n=v["name"]: self.open_chat(
+                {"id": k, "relay": None, "name": n}), tip=CHAT_TIP)
+            self.lan_box.addWidget(row(dot(GREEN, 8), text, link, chat, files, go, stretch_at=1))
 
     def _connect_contact(self, key, files=False):
         c = (self.s["contacts"] or {}).get(key) or {}
@@ -1035,7 +1096,8 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def shutdown(self):
-        for win in list(self.viewers.values()) + list(self.file_windows.values()):
+        for win in (list(self.viewers.values()) + list(self.file_windows.values()) +
+                    list(self.chats.values()) + list(self.host_chats.values())):
             win.close()
         self.indicators.close()
         self.tray.hide()

@@ -7,6 +7,7 @@ The same window asks about pairing («… хочет связаться»): then
 the other PC, and «Связать» remembers that PC for good.
 """
 
+from html import escape
 import math
 import time
 
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QHBo
                                QVBoxLayout)
 
 from ..auth import MODES
-from ..protocol import RIGHT_NAMES, RIGHTS
+from ..protocol import RIGHT_NAMES, RIGHTS, WATCH
 from . import icons
 from .theme import mono_font, style_window
 from .widgets import button, label, note
@@ -42,13 +43,16 @@ class ApproveDialog(QDialog):
         lay.setSpacing(10)
         record = request.get("record") or {}
         files_only = not self.pair and (request.get("want") or []) == ["files"]
+        watch = request.get("want") == [WATCH]
         title = label(f"«{request['name']}» хочет " + ("связаться с этим компьютером" if self.pair else
+                                                         "открыть чат и смотреть видео вместе" if watch else
                                                          "обменяться файлами с этим компьютером" if files_only else
                                                          "подключиться к этому компьютеру"), "h2", wrap=True)
         lay.addWidget(title)
+        title.setTextFormat(Qt.PlainText)
         who = [f"Устройство <b>{request['fp']}</b>"]
         if record:
-            who.append(f"вы запомнили его как «{record.get('name', '')}»")
+            who.append(f"вы запомнили его как «{escape(record.get('name') or '')}»")
         else:
             who.append("подключается впервые")
         who.append("через ретранслятор" if request.get("via_relay") else
@@ -56,6 +60,10 @@ class ApproveDialog(QDialog):
         info = label(" · ".join(who), "muted", wrap=True)
         info.setTextFormat(Qt.RichText)
         lay.addWidget(info)
+        if watch:
+            lay.addWidget(label("Вы сможете переписываться и вместе управлять плеером. "
+                                "Каждую ссылку вы открываете сами. Экран, мышь, клавиатура, "
+                                "файлы и буфер обмена остаются у вас.", "hint", wrap=True))
         if files_only:
             lay.addWidget(label("Только файлы: экран этого ПК он не увидит и управлять им не сможет. Ему "
                                 "откроются лишь папки из «Доступ» → «Папки для файлов».", "hint", wrap=True))
@@ -79,7 +87,7 @@ class ApproveDialog(QDialog):
         lay.addWidget(label("Разрешить:", "caption"))
         self.boxes = {}
         want = request.get("want") or []
-        for r in RIGHTS:
+        for r in ([WATCH] if watch else RIGHTS):
             cb = QCheckBox(RIGHT_NAMES[r])
             cb.setEnabled(r in want)
             cb.setChecked(r in want)
@@ -87,7 +95,8 @@ class ApproveDialog(QDialog):
                 cb.setToolTip("Устройство этого не просит")
             self.boxes[r] = cb
             lay.addWidget(cb)
-        self.boxes["view"].toggled.connect(self._view_toggled)
+        if not watch:
+            self.boxes["view"].toggled.connect(self._view_toggled)
 
         self.unattended = None
         if self.pair and not request.get("unattended", True):
@@ -107,12 +116,12 @@ class ApproveDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.remember)
         row.addWidget(self.mode, 1)
-        if not self.pair:                        # pairing remembers it anyway
+        if not self.pair and not watch:
             lay.addLayout(row)
         else:
             self.remember.hide()
             self.mode.hide()
-        if request.get("remember") and not self.pair:
+        if request.get("remember") and not self.pair and not watch:
             lay.addWidget(label("Устройство просит запомнить его, чтобы подключаться без подтверждения.",
                                 "hint", wrap=True))
 

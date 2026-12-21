@@ -124,6 +124,7 @@ def main():
     from marinremote.host.input import InputService
     from marinremote.host.power import PowerService
     from marinremote.host.video import VideoService
+    from marinremote.host.watch import WatchService
     from marinremote.journal import Journal
     from marinremote.net import Node
     from marinremote.system import register_links
@@ -145,7 +146,7 @@ def main():
     core = HostCore(settings, node, journal, approver, events=bridge)
     video = VideoService(core)
     core.services += [video, InputService(core, video), FilesService(core), ClipboardService(core, QtClipboard()),
-                      PowerService(core)]
+                      PowerService(core), WatchService(core)]
     win = MainWindow(settings, node, core, journal, approver, bridge)
 
     def on_second_instance():

@@ -79,6 +79,7 @@ WARNINGS = {
 
 
 class SessionWindow(QWidget):
+    chat_requested = Signal(dict)
     finished = Signal(str)              # the remote key, when the window closes
     full_requested = Signal()           # Ctrl+Alt+Enter caught by the keyboard hook
 
@@ -145,6 +146,8 @@ class SessionWindow(QWidget):
         self.files_btn = button("Файлы", "small", self.open_files,
                                 tip="Файлы этого и удалённого ПК; файлы можно и просто перетащить на картинку")
         self.stats_btn = button("Статистика", "small", self._toggle_stats)
+        self.chat_btn = button("Чат", "small", lambda: self.chat_requested.emit(self.target),
+                               tip="Чат и совместный просмотр видео")
         self.stats_btn.setCheckable(True)
         self.full_btn = button("На весь экран", "small", self._toggle_full,
                                tip="Ctrl+Alt+Enter — на весь экран и обратно")
@@ -152,7 +155,8 @@ class SessionWindow(QWidget):
         self.retry_btn = button("Подключиться снова", "small", self._retry)
         self.leave_btn = button("Отключить", "danger", self.close)
         for w in (self.monitor_box, self.quality_box, self.control_btn, self.keys_btn, self.clip_btn,
-                  self.files_btn, self.power_btn, self.stats_btn, self.full_btn, self.save_btn, self.retry_btn, self.leave_btn):
+                  self.files_btn, self.chat_btn, self.power_btn, self.stats_btn, self.full_btn,
+                  self.save_btn, self.retry_btn, self.leave_btn):
             w.setFocusPolicy(Qt.NoFocus)        # keys stay with the picture (and the remote PC)
             b.addWidget(w)
         lay.addWidget(self.bar)

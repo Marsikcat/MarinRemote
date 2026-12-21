@@ -43,6 +43,7 @@ class QtApprover(QObject, Approver):
 
 
 class HostBridge(QObject, HostEvents):
+    watch = Signal(str, dict)
     sessions = Signal(list)
     settings = Signal()
     journal = Signal(dict)
@@ -50,6 +51,9 @@ class HostBridge(QObject, HostEvents):
 
     def sessions_changed(self, sessions):
         self.sessions.emit(sessions)
+
+    def watch_message(self, sid, msg):
+        self.watch.emit(sid, msg)
 
     def power_changed(self, info):
         self.power.emit(info)

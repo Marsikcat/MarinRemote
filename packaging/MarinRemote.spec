@@ -13,6 +13,9 @@ ICON = str(ROOT / "assets" / "icon.ico")
 VERSION_INFO = str(ROOT / "build" / "version_info.txt")
 
 datas = [(str(ROOT / "VERSION"), ".")]
+for filename in ("MarinPlayer.exe", "WebView2Loader.dll", "Microsoft.Web.WebView2.Core.dll",
+                 "LICENSE.txt", "NOTICE.txt"):
+    datas.append((str(ROOT / "build" / "watch" / filename), "watch"))
 binaries = []
 hiddenimports = []
 # iroh loads its native library itself (ctypes); PyAV and PyNaCl (libsodium) ship theirs next to

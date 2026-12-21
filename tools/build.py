@@ -57,6 +57,7 @@ def icon():
 
 
 def pyinstaller(clean=True):
+    subprocess.run([sys.executable, str(ROOT / "tools" / "watch_player.py")], check=True, cwd=ROOT)
     env = dict(os.environ)
     # Developer tools (e.g. Poppler) may put incompatible ICU/Qt DLLs on PATH. Resolve system
     # dependencies against Windows and this Python installation, not unrelated applications.
