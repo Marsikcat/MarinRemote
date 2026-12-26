@@ -97,7 +97,8 @@ class FilesWindow(QWidget):
         self.bridge.state.connect(self._on_state)
         self.session = ViewerSession(self.node, self.target, WANT, self.s["name"], self.bridge,
                                      password=password)
-        self.files = FileClient(self.session, self.s.folder / "transfers.json")
+        profile = (self.s["contacts"].get(self.key) or {}).get("profile", {})
+        self.files = FileClient(self.session, self.s.folder / "transfers.json", profile.get("file_rate"))
         if self.manager is not None:
             self.manager.set_client(self.files)
         self.session.start()

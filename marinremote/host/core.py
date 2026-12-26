@@ -126,6 +126,7 @@ class HostCore:
                 rights = [r for r in entry["rights"] if r in hello["want"]]
                 granted = [r for r in entry.get("granted", rights) if r in hello["want"]]
                 if rights:
+                    s.audio_apps = entry.get("audio_apps")
                     return await self._admit(s, rights, "resume", granted)
         kind, extra = decide(self.s, s.key, hello)
         if kind == "reject":
@@ -231,11 +232,15 @@ class HostCore:
             if pair:
                 await self._paired(s, hello, rights, answer)
                 return False
+            if "audio" in rights:
+                s.audio_apps = answer.get("audio_apps")
             mode = None if rights == [P.WATCH] else answer.get("remember")
             if mode in MODES:
                 # what it didn't ask for this time («Только файлы») stays as it was remembered
                 kept = [r for r in P.clean_rights((record or {}).get("rights")) if r not in hello["want"]]
-                self.remember(s.key, (record or {}).get("name") or s.name, rights + kept, mode)
+                saved = [r for r in rights + kept if r != "audio" or s.audio_apps is None]
+                if saved:
+                    self.remember(s.key, (record or {}).get("name") or s.name, saved, mode)
             self.journal.write("approved", s.key, name=s.name, rights=rights, remember=mode)
             return await self._admit(s, rights, "approved")
         finally:
@@ -273,6 +278,7 @@ class HostCore:
         s.rights, s.how, s.started = list(rights), how, time.time()
         s.granted = P.clean_rights(set(s.rights) | set(granted or ()))
         token = self.tokens.issue(s.key, s.rights, s.sid, s.granted, s.room)
+        self.tokens.set_audio(s.sid, s.audio_apps)
         record = (self.s["trusted"] or {}).get(s.key)
         await s.write({"t": "auth", "ok": True, "sid": s.sid, "rights": s.rights, "resume": token, "caps": s.caps, "room": s.room,
                        "remembered": record.get("mode") if record else None,

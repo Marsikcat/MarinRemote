@@ -9,7 +9,7 @@ from .net import path_info
 
 class Outbox:
     """Bound the backlog. Only state snapshots can replace an older pending snapshot."""
-    REPLACE = {"clip", "clock", "video.quality", "video.key", "ping", "video.pause", "audio.listen"}
+    REPLACE = {"clip", "clock", "video.quality", "video.key", "ping", "video.pause", "audio.listen", "link.stats", "files.rate"}
 
     def __init__(self, fail):
         self.fail = fail
@@ -50,6 +50,13 @@ class Sample:
     changes: int
 
 
+FILE_RATES = (0, 1, 2, 5, 10, 20, 50, 100, 250, 500, 1000)
+
+
+def valid_rate(value):
+    return value if type(value) is int and value in FILE_RATES else 0
+
+
 class BandwidthController:
     """Let QUIC control the path. Pace bulk writes when interactive traffic suffers."""
     def __init__(self):
@@ -60,6 +67,31 @@ class BandwidthController:
         self.limit = self.next_write = self.congested_until = 0
         self.video_bytes = self.last_video = 0
         self.audio = False
+        self.cap = 0
+        self.remote = None
+
+    @property
+    def effective(self):
+        return min(self.limit, self.cap) if self.limit and self.cap else self.cap or self.limit
+
+    def restrict(self, mbps):
+        self.cap = valid_rate(mbps) * 125000
+
+    def reconnect(self):
+        self.base.clear()
+        self.previous = self.remote = None
+        self.last_video = self.video_bytes
+        self.next_write = self.congested_until = self.limit = 0
+
+    def receive_stats(self, msg):
+        loss, paced = msg.get("loss"), msg.get("paced")
+        if type(loss) in (float, int) and 0 <= loss <= 100 and type(paced) is int and 0 <= paced <= 10**10:
+            self.remote = (time.monotonic(), loss, paced)
+
+    def remote_stats(self):
+        if self.remote and time.monotonic() - self.remote[0] < 4:
+            return self.remote[1:]
+        return None, None
 
     def congestion(self):
         self.congested_until = time.monotonic() + 2
@@ -95,12 +127,14 @@ class BandwidthController:
                 self.limit = 0 if self.limit > max(up * 2, 512000) else self.limit * 1.3 + 32000
         self.previous = stats, now
         self.last_video = self.video_bytes
-        self.history.append(Sample(rtt, jitter, loss, up, down, route[0], self.limit, self.changes))
+        self.history.append(Sample(rtt, jitter, loss, up, down, route[0], self.effective, self.changes))
 
-    async def monitor(self, conn):
+    async def monitor(self, conn, report=None):
         while True:
             try:
                 self.sample(conn.stats(), path_info(conn), time.monotonic())
+                if report:
+                    report({"t": "link.stats", "loss": round(self.history[-1].loss, 2), "paced": int(self.effective)})
             except (RuntimeError, AttributeError, OSError):
                 return
             await asyncio.sleep(1)
@@ -109,13 +143,14 @@ class BandwidthController:
         # One shared clock across simultaneous transfers in this direction.
         pos = 0
         while pos < len(data):
-            if not self.limit:
+            rate = self.effective
+            if not rate:
                 await stream.write_all(data[pos:])
                 return
-            n = min(len(data) - pos, max(4096, min(65536, int(self.limit / 25))))
+            n = min(len(data) - pos, max(4096, min(65536, int(rate / 25))))
             now = time.monotonic()
             start = max(now, self.next_write)
-            self.next_write = start + n / self.limit
+            self.next_write = start + n / rate
             if start > now:
                 await asyncio.sleep(start - now)
             await stream.write_all(data[pos:pos+n])

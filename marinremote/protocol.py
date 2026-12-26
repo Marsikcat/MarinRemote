@@ -23,7 +23,7 @@ MAX_HEADER = 4096
 # A chat is a separate, attended session. It is never offered by pairing or desktop defaults.
 RIGHTS = ("view", "control", "files", "clipboard", "audio")
 CAPS = ("hevc", "av1", "audio.opus", "clip.png", "watch.group", "watch.voice", "watch.file",
-        "monitor.start", "metrics")
+        "monitor.start", "metrics", "files.rate", "link.stats")
 
 
 def capabilities(value):
@@ -50,7 +50,7 @@ NEEDS = {
     "fs.delete": "files", "get": "files", "put": "files", "put.end": "files", "xfer.cancel": "files",
     "power": "control",
     "watch": WATCH, "audio.listen": "audio", "video.codec": "view", "video.report": "view",
-    "clip.png": "clipboard",
+    "clip.png": "clipboard", "files.rate": "files",
 }
 FREE = {"ping", "bye"}
 

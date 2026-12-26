@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeade
 
 from ..updater import parse_version
 from ..viewer.sync import Sync
+from ..connection import FILE_RATES
 from ..viewer.files import human_speed, join
 from . import icons
 from .theme import style_window
@@ -186,7 +187,13 @@ class FileManager(QWidget):
         lay.addWidget(split, 3)
 
         # ── transfers ──
-        lay.addWidget(_row(label("ПЕРЕДАЧИ", "caption"), None,
+        self.rate_box = QComboBox()
+        for mbps in FILE_RATES:
+            self.rate_box.addItem(f"до {mbps} Мбит/с" if mbps else "Авто", mbps)
+        self.rate_box.setCurrentIndex(max(0, self.rate_box.findData(getattr(self.files, "rate", 0))))
+        self.rate_box.setToolTip("Общий предел на направление. Для скачивания нужен MarinRemote 0.8.0 у собеседника.")
+        self.rate_box.activated.connect(lambda _: self.files.set_rate(self.rate_box.currentData()))
+        lay.addWidget(_row(label("ПЕРЕДАЧИ", "caption"), None, label("Скорость файлов"), self.rate_box,
                            button("Убрать завершённые", "small", self.files.clear_finished)))
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["", "Файл", "Прогресс", "Скорость", "Состояние", ""])
@@ -242,6 +249,7 @@ class FileManager(QWidget):
         if self.sync:
             self.toggle_sync()
         self.files = files
+        self.rate_box.setCurrentIndex(max(0, self.rate_box.findData(files.rate)))
         self._rows = {}
         self.table.setRowCount(0)
 

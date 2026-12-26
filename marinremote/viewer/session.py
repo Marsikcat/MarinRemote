@@ -209,7 +209,7 @@ class ViewerSession:
         if self.connected_at is not None:
             self.reconnects += 1
         self.connected_at = time.monotonic()
-        self.flow = BandwidthController()
+        self.flow.reconnect()
         self.tasks = SessionTasks(self.net)
         self.queue = Outbox(lambda: self._close_conn(conn, P.CLOSE_IDLE, 'backlog'))
         self._set("connected")
@@ -250,6 +250,10 @@ class ViewerSession:
                 return
             msg = P.parse(raw)
             if msg is None or msg["t"] == "ping":
+                continue
+            if msg["t"] == "link.stats":
+                if "link.stats" in self.caps and "view" in self.rights:
+                    self.flow.receive_stats(msg)
                 continue
             if msg["t"] == "rights":
                 self.rights = [r for r in P.clean_rights(msg.get('rights')) if r in self.want]

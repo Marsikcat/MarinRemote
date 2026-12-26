@@ -12,7 +12,7 @@ ROOT = Path(SPECPATH).parent
 ICON = str(ROOT / "assets" / "icon.ico")
 VERSION_INFO = str(ROOT / "build" / "version_info.txt")
 
-datas = [(str(ROOT / "VERSION"), ".")]
+datas = [(str(ROOT / "VERSION"), "."), (str(ROOT / "build" / "audio" / "MarinAudio.exe"), "audio")]
 for filename in ("MarinPlayer.exe", "WebView2Loader.dll", "Microsoft.Web.WebView2.Core.dll",
                  "LICENSE.txt", "NOTICE.txt"):
     datas.append((str(ROOT / "build" / "watch" / filename), "watch"))

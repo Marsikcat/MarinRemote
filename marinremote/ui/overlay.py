@@ -10,6 +10,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
 from ..protocol import describe_rights
+from .audio_picker import caption
 from .theme import RED, T
 from .widgets import button, clear_layout, dot, label
 
@@ -24,11 +25,21 @@ def control_button(s, set_rights):
                       "Мышь и клавиатура зрителя перестают действовать; смотреть он продолжает")
     return button("Вернуть управление", None, lambda: set_rights(s["sid"], s["rights"] + ["control"]))
 
+def sound_button(s, choose):
+    if "audio" not in s["rights"] or "audio.opus" not in s.get("caps", []):
+        return None
+    apps = s.get("audio_apps")
+    names = ", ".join(a.name for a in apps or ())
+    return button(caption(apps) + " ▾", "small", lambda: choose(s["sid"]),
+                  tip=names or "Изменить источник звука для этого зрителя")
+
+
 class SessionPanel(QFrame):
     """Who is connected, shown in a corner; the panel can be dragged aside."""
 
     disconnect = Signal(str)        # sid
     disconnect_all = Signal()
+    sound = Signal(str)
     rights = Signal(str, list)      # sid, the rights it keeps
 
     def __init__(self):
@@ -67,6 +78,9 @@ class SessionPanel(QFrame):
             control = control_button(s, self.rights.emit)
             if control is not None:
                 row.addWidget(control)
+            audio = sound_button(s, self.sound.emit)
+            if audio is not None:
+                row.addWidget(audio)
             row.addWidget(btn)
             w = QWidget()
             w.setLayout(row)

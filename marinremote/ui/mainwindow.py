@@ -19,6 +19,8 @@ from ..codes import fingerprint, make_code, make_link, parse_code, pretty, relay
 from ..config import DISCOVERY_PORT, INSTANCE, PEER_PORT, VERSION
 from ..host.fs import drive_roots
 from ..host.watch import WatchService
+from ..host.audio import AudioService
+from .audio_picker import SourcePicker
 from ..hotkeys import KillHotkey, Recorder, describe
 from ..protocol import RIGHT_NAMES, RIGHTS, WATCH, describe_rights
 from ..system import autostart_enabled, is_elevated, open_firewall, set_autostart
@@ -26,7 +28,7 @@ from . import icons
 from .approve import ApproveDialog
 from .files_window import FilesWindow
 from .journalview import JournalView
-from .overlay import Indicators, control_button
+from .overlay import Indicators, control_button, sound_button
 from .pair import PairDialog
 from .profile import edit_profile, wake
 from .session_window import SessionWindow
@@ -168,6 +170,7 @@ class MainWindow(QMainWindow):
         node.listeners.append(self.node_signals.changed.emit)
 
         self.indicators = Indicators(core.disconnect, lambda: core.kill_all(), core.set_rights)
+        self.indicators.panel.sound.connect(self._select_sound)
         self._make_tray()
         self.hotkey = KillHotkey(settings)
         self.hotkey.triggered.connect(self._kill_all)
@@ -403,6 +406,17 @@ class MainWindow(QMainWindow):
         else:
             self._refresh_contacts()
 
+    def _select_sound(self, sid):
+        service = next((v for v in self.core.services if isinstance(v, AudioService)), None)
+        current = next((v for v in self.sessions if v["sid"] == sid), None)
+        if not service or not current or "audio" not in current["rights"]:
+            return
+        picker = SourcePicker(self if self.isVisible() else self.indicators.panel,
+                              current.get("audio_apps"), live=True)
+        picker.setWindowTitle(f"Звук для {current['name'][:32]} · {current['fp']}")
+        picker.accepted.connect(lambda: service.select(sid, picker.choice))
+        picker.open()
+
     def _on_sessions(self, sessions):
         self.sessions = sessions
         self._watch_sessions(sessions)
@@ -412,7 +426,8 @@ class MainWindow(QMainWindow):
         for s in sessions:
             text = label(f"<b>{escape(s['name'])}</b> · {s['fp']} · {describe_rights(s['rights'])}"
                          f" · {'через ретранслятор' if s.get('via_relay') else 'напрямую'}")
-            buttons = [b for b in (control_button(s, self.core.set_rights),
+            text.setWordWrap(True)
+            buttons = [b for b in (sound_button(s, self._select_sound), control_button(s, self.core.set_rights),
                                    button("Отключить", "danger", lambda _=False, sid=s["sid"]: self.core.disconnect(sid)))
                        if b is not None]
             self.sessions_box.addWidget(row(text, *buttons))

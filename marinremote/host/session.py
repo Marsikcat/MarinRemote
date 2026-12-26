@@ -38,6 +38,7 @@ class HostSession:
         self.tasks = SessionTasks(core.net)
         self.flow = BandwidthController()
         self.room = None
+        self.audio_apps = None
         self.caps = []
         self._pre_auth_logged = False
         self.reader = None           # the control stream's lines, from the hello on
@@ -46,6 +47,7 @@ class HostSession:
         return {"sid": self.sid, "key": self.key, "fp": self.fp, "name": self.name,
                 "rights": list(self.rights), "granted": list(self.granted), "started": self.started,
                 "how": self.how, "room": self.room, "caps": list(self.caps),
+                "audio_apps": self.audio_apps,
                 **path_info(self.conn)}
 
     def has(self, right):
@@ -77,13 +79,17 @@ class HostSession:
             self.close(P.CLOSE_PROTOCOL, "protocol")
             return
         for c in (self._read_lines(reader), self._write_lines(), self._read_datagrams(),
-                  self._accept_streams(), self.flow.monitor(self.conn)):
+                  self._accept_streams(), self.flow.monitor(self.conn, self._report)):
             self.tasks.start(c)
         try:
             text = await self.conn.closed()
         except Exception as e:
             text = str(e)
         return text
+
+    def _report(self, msg):
+        if "link.stats" in self.caps and self.has("view"):
+            self.post(msg)
 
     async def _read_hello(self, reader):
         """Up to the hello: anything before it is ignored (and noted in the journal)."""

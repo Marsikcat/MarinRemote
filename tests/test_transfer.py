@@ -129,6 +129,20 @@ def test_live_folder_sync_nested_updates_and_no_deletes(pair):
         job.stop()
 
 
+def test_file_rate_both_directions_across_reconnect(pair):
+    session, files = pair.connect()
+    files.set_rate(2)
+    until(lambda: session.flow.effective and pair.core.sessions[session.sid].flow.effective)
+    assert session.flow.effective == pair.core.sessions[session.sid].flow.effective == 250000
+    before = session.sid
+    pair.drop(session)
+    until(lambda: session.sid != before and session.state == "connected" and
+          session.sid in pair.core.sessions and pair.core.sessions[session.sid].flow.effective)
+    assert session.flow.effective == 250000
+    files.set_rate(0)
+    until(lambda: not session.flow.cap and not pair.core.sessions[session.sid].flow.cap)
+
+
 def test_folder_requests(pair):
     s, fc = pair.connect()
     make_file(pair.root / "docs" / "a.bin", 10)

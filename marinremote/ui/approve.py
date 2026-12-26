@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QHBo
 from ..auth import MODES
 from ..protocol import RIGHT_NAMES, RIGHTS, WATCH
 from . import icons
+from .audio_picker import SourcePicker, caption
 from .theme import mono_font, style_window
 from .widgets import button, label, note
 
@@ -89,6 +90,7 @@ class ApproveDialog(QDialog):
         lay.addSpacing(4)
         lay.addWidget(label("Разрешить:", "caption"))
         self.boxes = {}
+        self.audio_apps = None
         self._requested = want = request.get("want") or []
         for r in ([WATCH] if watch else RIGHTS):
             cb = QCheckBox(RIGHT_NAMES[r])
@@ -97,7 +99,21 @@ class ApproveDialog(QDialog):
             if r not in want:
                 cb.setToolTip("Устройство этого не просит")
             self.boxes[r] = cb
-            lay.addWidget(cb)
+            if r == "audio" and r in want and not self.pair:
+                cb.setText("Передавать звук")
+                self.pick_audio = button("Весь звук ПК · Выбрать…", "small", self._choose_apps)
+                self.pick_audio.setToolTip("Выбрать приложения для этой демонстрации")
+                row = QHBoxLayout()
+                row.addWidget(cb)
+                row.addStretch()
+                row.addWidget(self.pick_audio)
+                lay.addLayout(row)
+                self.sound_note = label("", "hint", wrap=True)
+                self.sound_note.hide()
+                lay.addWidget(self.sound_note)
+                cb.toggled.connect(lambda on: self.sound_note.setVisible(on and bool(self.audio_apps)))
+            else:
+                lay.addWidget(cb)
         if not watch:
             self.boxes["view"].toggled.connect(self._view_toggled)
 
@@ -156,8 +172,24 @@ class ApproveDialog(QDialog):
         QApplication.alert(self, 0)
         QApplication.beep()
 
+    def _choose_apps(self):
+        picker = SourcePicker(self, self.audio_apps)
+
+        def selected():
+            self.audio_apps = picker.choice
+            self.pick_audio.setText(caption(picker.choice) + " · Выбрать…")
+            self.pick_audio.setToolTip(", ".join(a.name for a in picker.choice or ()) or "Весь звук ПК")
+            self.boxes["audio"].setChecked(True)
+            self.sound_note.setText("Только выбранные приложения. Разрешение на звук не сохраняется в контакте.")
+            self.sound_note.setVisible(bool(picker.choice))
+
+        picker.accepted.connect(selected)
+        picker.open()
+
     def _view_toggled(self, on):
         """Control without seeing the screen makes no sense."""
+        if hasattr(self, "pick_audio"):
+            self.pick_audio.setEnabled(on)
         for key in ("audio", "control"):
             self.boxes[key].setEnabled(on and key in self._requested)
         if not on:
@@ -186,7 +218,8 @@ class ApproveDialog(QDialog):
         if not rights:
             self.countdown.setText("Отметьте хотя бы одно право — или нажмите «Отклонить».")
             return
-        self._finish({"allow": True, "rights": rights, "block": False,
+        extra = {"audio_apps": self.audio_apps} if self.audio_apps and "audio" in rights else {}
+        self._finish({"allow": True, "rights": rights, "block": False, **extra,
                       "remember": self.mode.currentData() if self.remember.isChecked() and not self.pair else None,
                       "unattended": self.unattended is not None and self.unattended.isChecked()})
 

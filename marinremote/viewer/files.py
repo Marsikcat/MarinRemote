@@ -21,6 +21,7 @@ import secrets
 
 from .. import protocol as P
 from ..config import write_json
+from ..connection import valid_rate
 from ..net import stop_stream
 from ..transfer import PRIORITY, Speed, receive_file, send_file, unique_name
 
@@ -55,7 +56,8 @@ class Transfer:
 
 
 class FileClient:
-    def __init__(self, session, store=None):
+    def __init__(self, session, store=None, rate=0):
+        self.rate = valid_rate(rate)
         self.session = session
         self.net = session.net
         self.store = store                  # transfers.json, or None
@@ -99,8 +101,20 @@ class FileClient:
         write_json(self.store, data)
 
     # ── session handler (network thread) ────────────────────────────
+    def set_rate(self, mbps):
+        self.rate = valid_rate(mbps)
+        self.net.call(self._rate)
+
+    def _rate(self):
+        s = self.session
+        if s.state == "connected" and "files" in s.rights:
+            s.flow.restrict(self.rate)
+            if "files.rate" in s.caps:
+                s.post({"t": "files.rate", "mbps": self.rate})
+
     def connected(self, session):
         """(Re)connected: whatever was on its way when the line dropped carries on by itself."""
+        self._rate()
         # questions asked on the line that dropped: their answers will never come
         for fut in self._requests.values():
             if not fut.done():
@@ -117,6 +131,8 @@ class FileClient:
 
     def on_message(self, msg):
         t = msg["t"]
+        if t == "rights":
+            self._rate()
         if t == "r":
             fut = self._requests.pop(msg.get("id"), None)
             if fut is not None and not fut.done():

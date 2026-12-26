@@ -5,6 +5,7 @@ import socket
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QLineEdit,
                                QMessageBox, QVBoxLayout)
 
+from ..connection import FILE_RATES
 from ..host.capture import QUALITY
 from ..protocol import RIGHT_NAMES, RIGHTS
 from .widgets import button, hbox, label
@@ -46,6 +47,8 @@ def edit_profile(owner, contact):
 
     quality = options("Качество", {k: v["label"] for k, v in QUALITY.items()}, old.get("quality"))
     codec = options("Кодек", {"auto": "Авто", "h264": "H.264", "hevc": "H.265", "av1": "AV1"}, old.get("codec"))
+    rate = options("Скорость файлов", {n: f"до {n} Мбит/с" if n else "Авто" for n in FILE_RATES},
+                   old.get("file_rate", 0))
     hw = QCheckBox("Аппаратное декодирование")
     hw.setChecked(old.get("hardware", True))
     v.addWidget(hw)
@@ -77,7 +80,7 @@ def edit_profile(owner, contact):
             QMessageBox.warning(dlg, "Профиль", str(exc))
             return
         contact["profile"] = dict(quality=quality.currentData(), codec=codec.currentData(), hardware=hw.isChecked(),
-                                  mac=value, rights=rights)
+                                  mac=value, rights=rights, file_rate=rate.currentData())
         dlg.accept()
     v.addWidget(hbox(None, button("Отмена", "secondary", dlg.reject), button("Сохранить", None, save)))
     return dlg.exec() == QDialog.Accepted

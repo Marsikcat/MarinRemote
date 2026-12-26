@@ -55,7 +55,10 @@ class FilesService(Service):
     # ── messages ────────────────────────────────────────────────────
     def on_message(self, s, msg):
         t = msg["t"]
-        if t.startswith("fs."):
+        if t == "files.rate":
+            if "files.rate" in s.caps:
+                s.flow.restrict(msg.get("mbps"))
+        elif t.startswith("fs."):
             self.net.spawn(self._fs(s, msg))
         elif t == "get":
             self._start(s, msg, self._get(s, msg))

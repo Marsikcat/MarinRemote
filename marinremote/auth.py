@@ -191,6 +191,11 @@ class ResumeTokens:
             if entry["sid"] == sid and entry["until"] is None:
                 entry["until"] = self.clock() + self.TTL
 
+    def set_audio(self, sid, apps):
+        for entry in self.items.values():
+            if entry["sid"] == sid:
+                entry["audio_apps"] = apps
+
     def set_rights(self, sid, rights):
         for entry in self.items.values():
             if entry["sid"] == sid:

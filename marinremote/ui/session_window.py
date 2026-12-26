@@ -276,7 +276,7 @@ class SessionWindow(QWidget):
         self.audio.volume = self.volume.value()
         self.rx = VideoReceiver(self.session, self.decoder)
         self.input = InputSender(self.session)
-        self.files = FileClient(self.session, self.s.folder / "transfers.json")
+        self.files = FileClient(self.session, self.s.folder / "transfers.json", self.profile.get("file_rate"))
         if self.file_manager is not None:
             self.file_manager.set_client(self.files)
         self.video.rx = self.rx
@@ -387,6 +387,8 @@ class SessionWindow(QWidget):
             self.video.update()
         elif t == "cursor":
             self.video.set_cursor(msg)
+        elif t == "audio.paused":
+            self._note("Источник звука недоступен. На передающем ПК можно выбрать другое приложение.")
         elif t == "clip":
             text = msg.get("text")
             if 'clipboard' in session.rights and self.clip_btn.isChecked() and isinstance(text, str) and 0 < len(text) <= MAX_CLIP:

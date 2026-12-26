@@ -68,6 +68,25 @@ def test_traffic_control_and_routes():
     assert flow.changes == 1 and not flow.limit
 
 
+def test_session_limits_and_safe_report():
+    from marinremote.ui.diagnostics import report
+    flow = BandwidthController()
+    flow.restrict(10)
+    flow.limit = 200000
+    assert flow.effective == 200000
+    flow.reconnect()
+    assert flow.effective == 1250000
+    flow.receive_stats({"loss": 1.2, "paced": 1250000})
+    flow.receive_stats({"loss": 200, "paced": -1})
+    assert flow.remote_stats() == (1.2, 1250000)
+    flow.sample(Obj(), {"via_relay": False, "via": "private-host", "rtt": 28}, 1)
+    data = report(Obj(flow=flow, reconnects=1), Obj(accelerated=False, decode_ms=5))
+    assert "private-host" not in repr(data)
+    assert data["recent"][0]["paced"] == 1250000
+    flow.restrict(False)
+    assert not flow.effective
+
+
 def test_outbox_limits_and_legacy_caps():
     assert P.capabilities(None) == [] and P.capabilities(["hevc", "bogus"]) == ["hevc"]
     async def check():

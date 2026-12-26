@@ -1,9 +1,21 @@
 """Local rolling minute of QUIC path measurements. No telemetry leaves the session."""
+from dataclasses import asdict
+import json
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QTimer, QPointF
 from PySide6.QtGui import QPainter, QPen, QColor, QPolygonF
-from PySide6.QtWidgets import QDialog, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QVBoxLayout, QWidget, QFileDialog, QMessageBox
 
-from .widgets import label
+from .widgets import label, button, hbox
+
+
+def report(session, decoder):
+    # Explicit field list. Never include remote addresses, user names, keys, paths or media.
+    loss, limit = session.flow.remote_stats()
+    return dict(reconnects=session.reconnects, decoder_ms=round(decoder.decode_ms, 2),
+                hardware=decoder.accelerated, remote_loss=loss, remote_file_bytes_per_sec=limit,
+                recent=[asdict(s) for s in list(session.flow.history)])
 
 
 class Plot(QWidget):
@@ -49,9 +61,21 @@ class Diagnostics(QDialog):
         self.status = label("", "muted", wrap=True)
         for w in (self.head, self.plot, self.status):
             layout.addWidget(w)
+        layout.addWidget(hbox(label("Без IP, ключей и названий программ", "hint"), None,
+                              button("Сохранить отчёт…", "small", self.save)))
         self.timer = QTimer(self, interval=1000, timeout=self.refresh)
         self.finished.connect(lambda: owner.stats_btn.setChecked(False))
         self.setAttribute(Qt.WA_ShowWithoutActivating)
+
+    def save(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Отчёт о соединении", "MarinRemote-network.json",
+                                              "JSON (*.json)")
+        if path:
+            try:
+                payload = report(self.owner.session, self.owner.decoder)
+                Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            except OSError as exc:
+                QMessageBox.warning(self, "Отчёт", str(exc))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -74,11 +98,17 @@ class Diagnostics(QDialog):
         s = samples[-1]
         route = "Ретранслятор" if s.relay else "Прямое соединение"
         self.head.setText(f"{route} · последние 60 с")
-        hint = "Потери данных. Проверьте Wi-Fi." if s.loss > 2 else (
+        remote_loss, remote_limit = session.flow.remote_stats()
+        detail = f"Потери на отправке {s.loss:.2f}%"
+        if remote_loss is not None:
+            detail += f" · на хосте {remote_loss:.2f}%"
+        if remote_limit:
+            detail += f" · скачивание до {remote_limit*8e-6:.1f} Мбит/с"
+        hint = "Потери данных. Проверьте Wi-Fi." if max(s.loss, remote_loss or 0) > 2 else (
             "Задержка нестабильна. Попробуйте снизить качество." if s.jitter > 20 else
             "Декодирование дольше 16 мс. Попробуйте 30 к/с." if self.owner.decoder.decode_ms > 16 else
             "Соединение стабильно." if s.rtt < 100 else "Высокая задержка сети.")
         limit = f" · отправка файлов до {s.paced*8e-6:.1f} Мбит/с" if s.paced else ""
         self.status.setText(f"Смен маршрута {s.changes} · переподключений {session.reconnects}\n"
                             f"Исходящий поток {s.up*8e-6:.2f} Мбит/с{limit}\n"
-                            f"Потери по исходящим байтам QUIC. {hint}")
+                            f"{detail}\n{hint}")
