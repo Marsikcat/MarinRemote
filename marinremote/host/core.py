@@ -128,6 +128,9 @@ class HostCore:
                 if rights:
                     s.audio_apps = entry.get("audio_apps")
                     return await self._admit(s, rights, "resume", granted)
+        if s.room and not self.rooms[s.room].can_enter(s.key):
+            await s.refuse("room_locked")
+            return False
         kind, extra = decide(self.s, s.key, hello)
         if kind == "reject":
             self.journal.write("denied", s.key, name=s.name, reason=extra, via=via["via"])
@@ -271,6 +274,9 @@ class HostCore:
         if s.room:
             from ..party import MAX_GUESTS
             party = self.rooms.get(s.room)
+            if party and not party.can_enter(s.key, how == "resume"):
+                await s.refuse("room_locked")
+                return False
             if not party or len(party.members) >= MAX_GUESTS:
                 await s.refuse("room")
                 return False

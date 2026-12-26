@@ -40,6 +40,10 @@ class Party:
         self.offer = self.playlist = None
         self.started = False
         self.sequence = 0
+        self.locked = self.host_only = False
+        self.muted = set()
+        self.removed = set()
+        self.leader = None
 
     def broadcast(self, msg, sender=None, members=None):
         for sid, s in self.members.items():
@@ -49,8 +53,37 @@ class Party:
     def roster(self):
         names = [s.name[:24] for s in self.members.values()]
         msg = dict(t="watch", op="roster", names=names)
-        self.notify(msg)
+        # Only the local organizer gets session IDs and fingerprints.
+        details = [dict(sid=s.sid, name=s.name[:24], fp=getattr(s, "fp", ""),
+                        muted=getattr(s, "key", None) in self.muted) for s in self.members.values()]
+        self.notify(dict(msg, details=details, locked=self.locked, host_only=self.host_only))
         self.broadcast(msg)
+        for s in self.members.values():
+            if "watch.policy" in getattr(s, "caps", ()):
+                s.post(dict(t="watch", op="policy", host_only=self.host_only,
+                            muted=s.key in self.muted, locked=self.locked))
+
+    def can_enter(self, key, resume=False):
+        return key not in self.removed and (not self.locked or resume)
+
+    def reclaim(self, sender):
+        if self.started and self.offer and sender == self.leader:
+            self.leader = None
+            self.notify(dict(t="watch", op="sync", id=self.offer["id"]))
+
+    def moderate(self, action, sid, enabled):
+        if action == "locked":
+            self.locked = bool(enabled)
+        elif action == "host_only":
+            self.host_only = bool(enabled)
+            if self.host_only:
+                self.reclaim(self.leader)
+        elif sid in self.members and action == "muted":
+            key = self.members[sid].key
+            (self.muted.add if enabled else self.muted.discard)(key)
+        else:
+            return
+        self.roster()
 
     def join(self, s):
         self.members[s.sid] = s
@@ -63,6 +96,9 @@ class Party:
             s.post(self.offer)
 
     def leave(self, sid):
+        if sid not in self.members:
+            return
+        self.reclaim(sid)
         self.members.pop(sid, None)
         self.numbers.pop(sid, None)
         self.accepted.discard(sid)
@@ -80,6 +116,7 @@ class Party:
             self.broadcast(dict(t="watch", op="stop", id=self.offer["id"]), members=self.accepted)
             self.broadcast(dict(t="watch", op="decline", id=self.offer["id"]), members=self.pending)
         self.offer, self.started = None, False
+        self.leader = None
         self.accepted.clear()
         self.pending.clear()
 
@@ -111,12 +148,17 @@ class Party:
             return
         if not self.offer or msg.get("id") != self.offer["id"]:
             return
+        if sender is not None and op in ("state", "tick") and self.host_only:
+            return
+        if op == "tick" and sender != self.leader:
+            return
         if op == "state" and (sender is None or sender in self.accepted):
             if msg["seq"] <= self.sequence:
                 # Two controls crossed. Ask the organizer to publish one authoritative update.
                 self.notify(dict(t="watch", op="sync", id=msg["id"]))
                 return
             self.sequence = msg["seq"]
+            self.leader = sender
         if sender is None:
             if op in ("decline", "stop"):
                 self._stop()
@@ -134,6 +176,7 @@ class Party:
             self._empty()
         elif sender in self.accepted:
             if op == "stop":
+                self.reclaim(sender)
                 self.accepted.discard(sender)
             elif op in ("state", "tick", "sync"):
                 self.notify(msg)

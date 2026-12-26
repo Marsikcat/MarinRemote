@@ -52,6 +52,7 @@ def window(app, tmp_path, autostart):
     win.show()
     yield win, node, approver, journal
     win.shutdown()
+    win.deleteLater()
     node.stop()
 
 

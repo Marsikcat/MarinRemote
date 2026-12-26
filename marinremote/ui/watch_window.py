@@ -264,7 +264,7 @@ class WatchWindow(QWidget, WatchFeatures):
 
     def receive(self, data, rtt=0):
         if self.live and not self.closing:
-            if not self._feature_message(data):
+            if not self._feature_message(data) and data.get("op") not in ("roster", "policy", "playlist", "enqueue"):
                 self.room.receive(data, rtt)
 
     def _chat(self):
@@ -428,12 +428,14 @@ class WatchWindow(QWidget, WatchFeatures):
             if m:
                 if not self.play.isEnabled() or (m.playing and not self.room.expected):
                     self.media_status.setText("Общая пауза и перемотка · громкость у каждого своя")
-                self.play.setEnabled(True)
+                if not self.room.can_control:
+                    self.media_status.setText("Воспроизведением управляет организатор")
+                self.play.setEnabled(self.room.can_control)
                 self.play.setText("Пауза" if (self.room.expected or m).playing else "Пуск")
                 self.sync.setEnabled(True)
                 duration = self.room.duration
-                self.back.setEnabled(bool(duration))
-                self.ahead.setEnabled(bool(duration))
+                self.back.setEnabled(bool(duration) and self.room.can_control)
+                self.ahead.setEnabled(bool(duration) and self.room.can_control)
                 self.clock.setText(timestamp(m.at) + (f" / {timestamp(duration)}" if duration else " · эфир"))
 
     def closeEvent(self, event):

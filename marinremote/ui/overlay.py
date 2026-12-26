@@ -133,3 +133,4 @@ class Indicators:
     def close(self):
         self.update([])
         self.panel.close()
+        self.panel.deleteLater()

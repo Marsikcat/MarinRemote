@@ -26,12 +26,31 @@ class WatchService(Service):
             for sid in list(party.members):
                 self.core.disconnect(sid)
 
+    def moderate(self, key, action, sid=None, enabled=False):
+        """Only reachable from the local organizer UI, never the chat command parser."""
+        self.core.net.call(self._moderate, key, action, sid, enabled)
+
+    def _moderate(self, key, action, sid, enabled):
+        party = self.core.rooms.get(key)
+        if not party:
+            return
+        if action == "remove" and sid in party.members:
+            device = party.members[sid].key
+            party.removed.add(device)
+            for other, s in list(party.members.items()):
+                if s.key == device:
+                    party.leave(other)
+                    self.core._disconnect(other)
+            return
+        party.moderate(action, sid, enabled)
+
     def session_started(self, s):
         if s.rights == [WATCH]:
             self.inboxes[s.sid] = Inbox()
             if s.room:
                 party = self.core.rooms.get(s.room)
-                if not party or len(party.members) >= MAX_GUESTS:
+                if (not party or len(party.members) >= MAX_GUESTS
+                        or not party.can_enter(s.key, s.how == "resume")):
                     self.core.disconnect(s.sid)
                 else:
                     party.join(s)
@@ -59,7 +78,7 @@ class WatchService(Service):
                     party = self.core.rooms.get(s.room)
                     if party:
                         party.route(data, s.sid)
-                elif data["op"] not in ("roster", "playlist"):
+                elif data["op"] not in ("roster", "playlist", "policy"):
                     self.core.events.watch_message(s.sid, data)
         return True
 
@@ -71,6 +90,8 @@ class WatchService(Service):
             return True
         party = self.core.rooms.get(s.room)
         if party and s.sid in party.members:
+            if s.key in party.muted:
+                return True
             payload = bytes([party.numbers[s.sid]]) + data[6:]
             for sid, peer in party.members.items():
                 if sid != s.sid and "watch.voice" in peer.caps:

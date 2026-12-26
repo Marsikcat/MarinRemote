@@ -110,6 +110,27 @@ def test_room_isolation_and_late_join():
     assert checked(dict(t="watch", op="react", emoji="🔥"))
 
 
+def test_only_organizer_can_control_and_resume_does_not_restore_muted_voice():
+    guest, organizer = [], []
+    party = Party(organizer.append)
+    peer = Obj(sid="guest", key="abc", caps=["watch.policy"], name="guest", post=guest.append)
+    party.join(peer)
+    party.moderate("locked", None, True)
+    party.moderate("host_only", None, True)
+    party.moderate("muted", "guest", True)
+    assert party.can_enter("abc", True) and not party.can_enter("abc")
+    k = room_id()
+    party.route(dict(t="watch", op="offer", url="https://example.org/a", id=k))
+    party.route(dict(t="watch", op="accept", id=k), "guest")
+    party.route(dict(t="watch", op="state", id=k, at=10, rate=1, playing=True, seq=1), "guest")
+    assert organizer[-1]["op"] == "accept" and party.sequence == 0
+    party.leave("guest")
+    peer.sid = "new"
+    party.join(peer)
+    assert [msg for msg in guest if msg["op"] == "policy"][-1]["muted"]
+    assert all("details" not in msg for msg in guest)
+
+
 def test_resume_token_is_scoped_to_room():
     token = room_id()
     link = invite_link(Obj(id="ab"*32, addr={}), token)

@@ -93,6 +93,49 @@ def test_room_three_endpoints_separate_consent_and_voice(tmp_path, monkeypatch):
         shutdown(core, nodes)
 
 
+def test_organizer_policies_and_room_lock(tmp_path):
+    ps, nodes, core, target, bridge = pair(tmp_path, 3)
+    svc = WatchService(core)
+    core.services.append(svc)
+    token = room_id()
+    svc.create(token)
+    wait(lambda: token in core.rooms)
+    org = WatchWindow(ps[0], nodes[0], dict(id=nodes[0].id, room=token), service=svc, sid="room:"+token)
+    bridge.watch.connect(lambda sid, data: org.receive(data))
+    a = WatchWindow(ps[1], nodes[1], dict(target, room=token))
+    b = None
+    try:
+        wait(lambda: a.live and org.details)
+        org._people()
+        org.people.actions()[0].trigger()
+        org.people.actions()[1].trigger()
+        wait(lambda: org.locked and not a.room.can_control)
+        first = org.details[0]
+        svc.moderate(token, "muted", first["sid"], True)
+        wait(lambda: not a.mic_btn.isEnabled() and a.voice_muted)
+        a._post(dict(t="watch", op="policy", locked=False, muted=False, host_only=False))
+        a.room.chat("hello")
+        wait(lambda: org.messages.count() == 2)
+        assert not a.room.can_control and org.locked
+        b = WatchWindow(ps[2], nodes[2], dict(target, room=token))
+        wait(lambda: b.session.state == "closed")
+        assert b.session.detail["auth"] == "room_locked"
+        org._queue_url("https://example.org/one")
+        org._queue_url("https://example.org/two")
+        org._edit_queue(1)
+        wait(lambda: a.queue_urls == ["https://example.org/two", "https://example.org/one"])
+        org._edit_queue(0)
+        wait(lambda: a.queue_urls == ["https://example.org/two"])
+        svc.moderate(token, "remove", first["sid"])
+        wait(lambda: not org.members and not a.live)
+        assert nodes[1].id in core.rooms[token].removed
+    finally:
+        for w in (a, b, org):
+            if w:
+                w.close()
+        shutdown(core, nodes)
+
+
 def test_touch_viewer_receives_h264_without_control(tmp_path):
     ps, nodes, core, target, bridge = pair(tmp_path)
     svc = VideoService(core, monitors=lambda: [dict(id=0, dev="test", x=0, y=0, primary=True,

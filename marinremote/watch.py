@@ -81,6 +81,10 @@ def checked(msg):
         items = msg.get("items")
         if isinstance(items, list) and len(items) <= 16 and all(public_url(u) for u in items):
             return dict(t="watch", op=op, items=[public_url(u) for u in items])
+    if op == "policy":
+        if all(type(msg.get(k)) is bool for k in ("host_only", "locked", "muted")):
+            return dict(t="watch", op=op, locked=msg["locked"], host_only=msg["host_only"], muted=msg["muted"])
+        return None
     if op == "roster":
         names = msg.get("names")
         if isinstance(names, list) and len(names) <= 6 and all(isinstance(n, str) for n in names):
@@ -132,6 +136,7 @@ class Room:
     def __init__(self, send, event, host=False, clock=time.monotonic):
         self.send, self.event, self.host, self.clock = send, event, host, clock
         self.pending = self.active = None
+        self.can_control = True
         self.reset()
 
     def reset(self):
@@ -261,6 +266,12 @@ class Room:
         self.event("apply", target)
 
     def _publish(self, media, tick=False, hold=False):
+        if not self.can_control:
+            self.leader = False
+            if self.clock() - self.sent >= 1:
+                self.sent = self.clock()
+                self.sync()
+            return
         if not tick:
             self.seq += 1
         self.sent, self.leader = self.clock(), True
@@ -268,7 +279,7 @@ class Room:
         self._emit("tick" if tick else "state", seq=self.seq, **vars(media), **flags)
 
     def control(self, offset=None):
-        if not self.active or not self.last:
+        if not self.active or not self.last or not self.can_control:
             return
         m = self._current()
         if offset is None:
@@ -292,7 +303,8 @@ class Room:
             elif now - self.waiting_since >= 1.0 and not self.buffer_hold:
                 self.buffer_hold = True
                 self._publish(Media(media.at, False, media.rate), hold=True)
-                self.event("buffering", None)
+                if self.can_control:
+                    self.event("buffering", None)
             return
         self.waiting_since = None
         if obj.get("seeking"):

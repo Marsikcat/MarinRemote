@@ -23,7 +23,7 @@ MAX_HEADER = 4096
 # A chat is a separate, attended session. It is never offered by pairing or desktop defaults.
 RIGHTS = ("view", "control", "files", "clipboard", "audio")
 CAPS = ("hevc", "av1", "audio.opus", "clip.png", "watch.group", "watch.voice", "watch.file",
-        "monitor.start", "metrics", "files.rate", "link.stats")
+        "monitor.start", "metrics", "files.rate", "link.stats", "watch.policy")
 
 
 def capabilities(value):
@@ -66,6 +66,7 @@ CLOSE_IDLE = 6          # nothing heard for too long
 # why a login failed, as the viewer explains it (retry_after fills {wait})
 AUTH_REASONS = {
     "room": "Комната закрыта или все места заняты.",
+    "room_locked": "Организатор закрыл вход в комнату.",
     "denied": "На удалённом ПК отказали в подключении.",
     "timeout": "На удалённом ПК никто не ответил за 30 секунд.",
     "bad_password": "Неверный пароль.",

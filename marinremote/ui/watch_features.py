@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QMenu, QLabel
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QMenu, QLabel, QMessageBox
 
 from .. import audio
 from ..party import REACTIONS, invite_link
@@ -36,6 +36,8 @@ class WatchFeatures:
         self.organizer = bool(self.party and self.service)
         self.peer_caps = target.get("caps", [])
         self.members = []
+        self.details = []
+        self.locked = self.host_only = self.voice_muted = False
         self.queue_urls = []
         self.local_media = {}
         self.current_url = self.resume_at = None
@@ -72,7 +74,15 @@ class WatchFeatures:
         self.playlist.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.next_btn = button("Включить", "small", self._play_next)
         self.next_btn.setVisible(not self.party or self.organizer)
-        self.queue_panel = hbox(self.playlist, self.next_btn)
+        self.queue_more = button("⋯", "small", tip="Изменить очередь")
+        options = QMenu(self.queue_more)
+        options.addAction("Выше", lambda: self._edit_queue(-1))
+        options.addAction("Ниже", lambda: self._edit_queue(1))
+        options.addSeparator()
+        options.addAction("Убрать из очереди", lambda: self._edit_queue(0))
+        self.queue_more.setMenu(options)
+        self.queue_more.setVisible(bool(self.service))
+        self.queue_panel = hbox(self.playlist, self.next_btn, self.queue_more)
         self.queue_panel.hide()
         chat.addWidget(self.queue_panel)
         self.reaction = QLabel(self, Qt.ToolTip | Qt.FramelessWindowHint)
@@ -85,7 +95,62 @@ class WatchFeatures:
             self.roster.setWordWrap(True)
             chat.addWidget(self.roster)
         if self.organizer:
-            chat.addWidget(button("Копировать приглашение", "secondary", self._invite_link))
+            self.people_btn = button("Участники ▾", "small", tip="Управление комнатой")
+            self.people = QMenu(self.people_btn)
+            self.people.aboutToShow.connect(self._people)
+            self.people_btn.setMenu(self.people)
+            chat.addWidget(hbox(self.people_btn, button("Пригласить", "small", self._invite_link,
+                                                      tip="Копировать приглашение в комнату"), None))
+
+    def _people(self):
+        menu = self.people
+        menu.clear()
+        for title, field in (("Закрыть вход для новых гостей", "locked"),
+                             ("Только я управляю плеером", "host_only")):
+            item = menu.addAction(title)
+            item.setCheckable(True)
+            item.setChecked(getattr(self, field))
+            item.triggered.connect(lambda on, k=field: self.service.moderate(self.party, k, enabled=on))
+        menu.addSeparator()
+        if not self.details:
+            menu.addAction("Гостей пока нет").setEnabled(False)
+        for guest in self.details:
+            text = guest["name"].replace("&", "&&") + " · " + guest["fp"]
+            sub = menu.addMenu(text)
+            voice = sub.addAction("Отключить голос для всех")
+            voice.setCheckable(True)
+            voice.setChecked(guest["muted"])
+            voice.triggered.connect(lambda on, sid=guest["sid"]: self.service.moderate(self.party, "muted", sid, on))
+            sub.addAction("Исключить из комнаты…", lambda _=False, g=guest: self._remove_guest(g))
+
+    def _remove_guest(self, guest):
+        text = f"Устройство {guest['fp']} будет отключено и не сможет снова войти в эту комнату."
+        if QMessageBox.question(self, "Исключить участника?", text, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) == QMessageBox.Yes:
+            self.service.moderate(self.party, "remove", guest["sid"])
+
+    def _policy(self, data):
+        self.locked, self.host_only = data["locked"], data["host_only"]
+        self.room.can_control = not self.host_only
+        if self.host_only:
+            self.room.leader = False
+        for b in (self.play, self.back, self.ahead):
+            b.setEnabled(not self.host_only and self.room.last is not None)
+        self.voice_muted = data["muted"]
+        if self.voice_muted:
+            self._mic(False)
+            self.mic_btn.setChecked(False)
+            self.status.setText("Организатор отключил передачу вашего голоса")
+        self.mic_btn.setEnabled(self.live and not self.voice_muted and "watch.voice" in self.session.caps)
+        self.mic_btn.setToolTip("Организатор отключил ваш голос" if self.voice_muted else "Передавать голос всем")
+        self._room_summary()
+
+    def _room_summary(self):
+        suffix = " · вход закрыт" if self.locked else ""
+        if self.host_only:
+            suffix += " · управляет организатор"
+        self.roster.setText(f"В комнате {1+len(self.members)} из 7" + suffix)
+        self.roster.setToolTip(" · ".join(self.members))
 
     def _invite_link(self):
         QGuiApplication.clipboard().setText(invite_link(self.node, self.party))
@@ -115,7 +180,7 @@ class WatchFeatures:
         if self.mic:
             self.mic.stop()
             self.mic = None
-        if not on or not self.live:
+        if not on or not self.live or self.voice_muted:
             self.mic_btn.setText("Микрофон")
             return
         self.mic_btn.setText("● В эфире")
@@ -166,11 +231,23 @@ class WatchFeatures:
             self.queue_urls.append(url)
         self._refresh_queue()
 
+    def _edit_queue(self, offset):
+        index = self.playlist.currentIndex()
+        if not self.service or index < 0 or not 0 <= index + offset < len(self.queue_urls):
+            return
+        current = self.queue_urls.pop(index)
+        if offset:
+            self.queue_urls.insert(index + offset, current)
+        self._refresh_queue()
+
     def _refresh_queue(self):
+        current = self.playlist.currentData()
         self.playlist.clear()
         for i, url in enumerate(self.queue_urls, 1):
             self.playlist.addItem(f"{i}. {urlsplit(url).hostname} · {urlsplit(url).path[-35:]}", url)
             self.playlist.setItemData(i-1, url, Qt.ToolTipRole)
+        if current in self.queue_urls:
+            self.playlist.setCurrentIndex(self.queue_urls.index(current))
         self.queue_panel.setVisible(bool(self.queue_urls))
         if self.service:
             self._post(dict(t="watch", op="playlist", items=list(self.queue_urls)))
@@ -238,14 +315,19 @@ class WatchFeatures:
         elif op == "playlist" and not self.service:
             self.queue_urls = data["items"]
             self._refresh_queue()
+        elif op == "policy" and self.party and not self.organizer:
+            self._policy(data)
         elif op == "roster" and self.party:
             if self.mic and len(data["names"]) > len(self.members):
                 self._mic(False)
                 self.mic_btn.setChecked(False)
                 self.status.setText("В комнату вошёл участник. Микрофон выключен.")
             self.members = data["names"]
-            self.roster.setText(f"В комнате {1+len(self.members)} из 7")
-            self.roster.setToolTip(" · ".join(self.members))
+            if self.organizer:
+                self.details = data.get("details", [])
+                self.locked = data.get("locked", False)
+                self.host_only = data.get("host_only", False)
+            self._room_summary()
         else:
             return False
         return True

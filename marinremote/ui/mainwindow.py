@@ -1150,7 +1150,7 @@ class MainWindow(QMainWindow):
     # ═════════════════════════ tray & closing ══════════════════════
     def _make_tray(self):
         self.tray = QSystemTrayIcon(icons.app_icon(), self)
-        menu = QMenu()
+        menu = QMenu(self)
         show = QAction("Открыть MarinRemote", menu)
         show.triggered.connect(self.show_window)
         self.kill_action = QAction("Отключить все сеансы", menu)
