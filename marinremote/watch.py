@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import re
 import secrets
 import time
+from .party import REACTIONS
 from urllib.parse import urlsplit, urlunsplit
 
 MAX_TEXT = 4096
@@ -72,6 +73,18 @@ def checked(msg):
     if not isinstance(msg, dict) or msg.get("t") != "watch":
         return None
     op = msg.get("op")
+    if op == "react" and msg.get("emoji") in REACTIONS:
+        return dict(t="watch", op=op, emoji=msg["emoji"])
+    if op == "enqueue" and (url := public_url(msg.get("url"))):
+        return dict(t="watch", op=op, url=url)
+    if op == "playlist":
+        items = msg.get("items")
+        if isinstance(items, list) and len(items) <= 16 and all(public_url(u) for u in items):
+            return dict(t="watch", op=op, items=[public_url(u) for u in items])
+    if op == "roster":
+        names = msg.get("names")
+        if isinstance(names, list) and len(names) <= 6 and all(isinstance(n, str) for n in names):
+            return dict(t="watch", op=op, names=[n[:24] for n in names])
     if op == "chat":
         body = msg.get("text")
         if isinstance(body, str) and 0 < len(body) <= MAX_TEXT:
@@ -126,6 +139,8 @@ class Room:
         self.leader = self.autoplay = False
         self.stamp = self.sent = self.applied = 0
         self.seq = 0
+        self.waiting_since = None
+        self.buffer_hold = False
         self.duration = 0
 
     def _emit(self, op, **fields):
@@ -172,6 +187,7 @@ class Room:
     def stop(self):
         if self.active:
             self._emit("stop")
+            self.event("before_stop", None)
             self.reset()
             self.event("stop", None)
 
@@ -209,6 +225,7 @@ class Room:
                 self.event("dismiss", None)
         elif key == self.active:
             if op == "stop":
+                self.event("before_stop", None)
                 self.reset()
                 self.event("stop", None)
             elif op == "sync":
@@ -268,8 +285,22 @@ class Room:
         media = Media.parse(obj)
         if not self.active or not media or not number(obj.get("duration"), 0, MAX_TIME):
             return
-        if obj.get("seeking") or obj.get("waiting"):
+        if obj.get("waiting") and not obj.get("seeking"):
+            now = self.clock()
+            if self.waiting_since is None:
+                self.waiting_since = now
+            elif now - self.waiting_since >= 1.0 and not self.buffer_hold:
+                self.buffer_hold = True
+                self._publish(Media(media.at, False, media.rate), hold=True)
+                self.event("buffering", None)
             return
+        self.waiting_since = None
+        if obj.get("seeking"):
+            return
+        if self.buffer_hold:
+            self.buffer_hold = False
+            if self.leader and media.playing:
+                self._publish(media)
         now = self.clock()
         self.duration = obj["duration"]
         old, elapsed = self.last, now - self.stamp

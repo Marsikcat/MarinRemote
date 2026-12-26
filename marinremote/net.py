@@ -22,32 +22,11 @@ import time
 
 import iroh
 
+from .iroh_adapter import enable_bulk_copy
 from .config import DISCOVERY_PORT, PEER_PORT
 from .protocol import ALPN, APP, MAX_HEADER, MAX_LINE, PROTO, STREAM_MAGIC, parse_stream_header
 
-def _speed_up_bindings():
-    """iroh's generated Python bindings copy every byte handed to Rust (write_all, datagrams) one
-    at a time in a Python loop: ~6 MB/s and a whole core, for files and video alike. Copy the
-    buffer in one go instead — the same bytes in the same place, ~30 times faster. Only applied
-    while the buffer still looks the way this code expects."""
-    import ctypes
-    ffi = getattr(iroh, "iroh_ffi", None)
-    builder = getattr(ffi, "_UniffiRustBufferBuilder", None)
-    buffer = getattr(ffi, "_UniffiRustBuffer", None)
-    fields = dict(getattr(buffer, "_fields_", []))
-    if builder is None or fields.get("data") is not ctypes.POINTER(ctypes.c_char) or not hasattr(builder, "_reserve"):
-        return False
-
-    def write(self, value):
-        n = len(value)
-        with self._reserve(n):
-            ctypes.memmove(ctypes.cast(self.rbuf.data, ctypes.c_void_p).value + self.rbuf.len, bytes(value), n)
-
-    builder.write = write
-    return True
-
-
-FAST_BINDINGS = _speed_up_bindings()
+FAST_BINDINGS = enable_bulk_copy()
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 IPV4 = r"(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})"
 KEY_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -225,6 +204,7 @@ class Node:
         self.id = iroh.SecretKey.from_bytes(self.secret).public().to_bytes().hex()
         self.port_wanted, self.mode, self.bind_host = port, mode, bind_host
         self.lan, self.discovery_port = lan, discovery_port
+        self.generation = 0
         self.ep = None
         self.port = None
         self.on_incoming = None
@@ -293,11 +273,16 @@ class Node:
         new = {"relay": a.relay_url(), "addrs": a.direct_addresses()[:8]}
         if new != self.addr:
             self.addr = new
+            self.generation += 1
             self._notify("addr")
 
     async def _maintain(self):
+        last = time.time()
         while self.running:
-            await asyncio.sleep(2)
+            await asyncio.sleep(1)
+            if time.time() - last > 4:
+                self.generation += 1
+            last = time.time()
             try:
                 self._refresh_addr()
             except Exception:
@@ -429,6 +414,7 @@ class Node:
             self.seen[key] = {"ip": ip, "port": port, "name": name,
                               "first": now if fresh else entry["first"], "last": now}
         if fresh:
+            self.generation += 1
             self._announce(sock, only=ip)   # answer directly so they find us without waiting
         if changed:
             self._notify("lan")

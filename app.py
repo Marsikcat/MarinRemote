@@ -121,6 +121,7 @@ def main():
     from marinremote.host.clipboard import ClipboardService
     from marinremote.host.core import HostCore
     from marinremote.host.files import FilesService
+    from marinremote.host.audio import AudioService
     from marinremote.host.input import InputService
     from marinremote.host.power import PowerService
     from marinremote.host.video import VideoService
@@ -146,7 +147,7 @@ def main():
     core = HostCore(settings, node, journal, approver, events=bridge)
     video = VideoService(core)
     core.services += [video, InputService(core, video), FilesService(core), ClipboardService(core, QtClipboard()),
-                      PowerService(core), WatchService(core)]
+                      PowerService(core), WatchService(core), AudioService(core)]
     win = MainWindow(settings, node, core, journal, approver, bridge)
 
     def on_second_instance():

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>MarinRemote · Android</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#14151b;color:#f5f6ff;font:15px system-ui}
+main{max-width:1280px;margin:auto;padding:14px}h1{font-size:20px;margin:6px 0 16px}
+section,header,nav{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+input[type=text],button,select{background:#2c2f3c;color:inherit;font:inherit;border:0;border-radius:10px;padding:12px}
+input[type=text]{min-width:120px;flex:1}button{touch-action:manipulation;cursor:pointer}
+#start{background:#5764ed}#stop{background:#ae3850;margin-left:auto}#state{color:#c3c6dd;margin:12px 0}
+#stage{position:relative;background:black;margin:12px auto;width:fit-content;max-width:100%}
+canvas{display:block;touch-action:none;width:auto;height:auto;max-width:100%;max-height:76dvh}
+#stage:fullscreen{display:flex;justify-content:center;align-items:center}#stage:fullscreen canvas{max-height:100dvh}
+#pointer{position:absolute;width:9px;height:9px;border-radius:50%;background:#a6e3ff;box-shadow:0 0 0 1px black;pointer-events:none}
+[hidden]{display:none!important}#keys{padding-top:10px}#keys div{display:flex;gap:3px;margin:4px 0;justify-content:center}
+#keys button{padding:10px 0;flex:1;min-width:0}#keys .wide{flex:3}label{padding:8px}
+</style>
+<main><header><h1>MarinRemote</h1><button id="stop" hidden>Отключить</button></header>
+<section id="form"><input id="code" type="text" placeholder="Код ПК mr-…" autocomplete="off" spellcheck="false">
+<label><input id="control" type="checkbox"> Управление</label><button id="start">Подключиться</button></section>
+<div id="state">Подтвердите подключение на компьютере</div>
+<div id="stage" hidden><canvas></canvas><i id="pointer" hidden></i></div>
+<nav id="actions" hidden><select id="monitor"></select><button id="full">На весь экран</button>
+<button id="right">ПКМ</button><button id="up">↑</button><button id="down">↓</button><button id="keyboard">Клавиши</button></nav>
+<div id="keys" hidden></div></main>
+<script>
+const $=s=>document.getElementById(s), secret=location.hash.slice(1), screenCanvas=document.querySelector('canvas'), ctx=screenCanvas.getContext('2d');
+const request=(path,obj={})=>fetch('/'+path,{method:'POST',headers:{Authorization:secret},body:JSON.stringify(obj)});
+let runId=0,running=false,live=false,control=false,decoder=null,serial=Promise.resolve(),cursor={x:32768,y:32768},monitors='',shift=false;
+function cmd(op,fields={}){
+  serial=serial.then(async()=>{
+    const result=await request('command',{op,...fields});
+    if(!result.ok){if(op==='connect'){running=false;$('form').hidden=false;$('stop').hidden=true}throw Error('Проверьте код подключения и ссылку клиента')}
+    const data=await result.json();
+    $('state').textContent=data.status+' · '+data.fp;
+    live=data.live;control=data.control;
+    if(data.monitors.length&&JSON.stringify(data.monitors)!==monitors){
+      monitors=JSON.stringify(data.monitors);
+      $('monitor').replaceChildren(...data.monitors.map(m=>new Option(m.name,m.id)));
+    }
+    if(data.current!=null)$('monitor').value=String(data.current);
+    $('monitor').hidden=data.monitors.length<2;
+    for(const id of ['right','up','down','keyboard'])$(id).hidden=!control;
+    $('stage').hidden=$('actions').hidden=!live;
+    if(!control)$('keys').hidden=true;
+    const c=data.cursor;
+    $('pointer').hidden=!c||((c[2]&3)!==3);
+    if(c){$('pointer').style.left=(screenCanvas.offsetLeft+c[0]*screenCanvas.clientWidth/65535)+'px';
+          $('pointer').style.top=(screenCanvas.offsetTop+c[1]*screenCanvas.clientHeight/65535)+'px'}
+  }).catch(err=>{$('state').textContent=err.message});
+  return serial;
+}
+function reset(){
+  if(decoder&&decoder.state!=='closed')decoder.close();
+  decoder=new VideoDecoder({output:frame=>{
+    if(live){screenCanvas.width=frame.displayWidth;screenCanvas.height=frame.displayHeight;ctx.drawImage(frame,0,0)}
+    frame.close()
+  },error:()=>{decoder=null;cmd('keyframe')}});
+  decoder.configure({codec:'avc1.640028',optimizeForLatency:true})
+}
+async function frames(id){
+  while(running&&id===runId){
+    if(!live){await new Promise(r=>setTimeout(r,200));continue}
+    try{
+      const response=await request('frame'),data=await response.arrayBuffer();
+      if(id!==runId||!running||!live||data.byteLength<10)continue;
+      const view=new DataView(data), key=view.getUint8(8);
+      if(!decoder&&!key)continue;
+      if(key&&(!decoder||decoder.decodeQueueSize>5))reset();
+      decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Number(view.getBigUint64(0,true)),data:new Uint8Array(data,9)}))
+    }catch{await new Promise(r=>setTimeout(r,300));decoder=null;cmd('keyframe')}
+  }
+}
+$('start').onclick=async()=>{
+ if(!window.VideoDecoder){$('state').textContent='Нужен браузер с WebCodecs и H.264';return}
+ if(running)return;
+ const id=++runId;running=true;$('form').hidden=true;$('stop').hidden=false;
+ await cmd('connect',{code:$('code').value,control:$('control').checked});frames(id)
+};
+$('stop').onclick=()=>{runId++;running=false;live=false;cmd('close');$('form').hidden=false;$('stop').hidden=true;
+ if(decoder&&decoder.state!=='closed')decoder.close();decoder=null;screenCanvas.width=0};
+setInterval(()=>{if(running)cmd('status')},600);
+$('full').onclick=()=>$('stage').requestFullscreen();
+$('monitor').onchange=e=>cmd('monitor',{id:Number(e.target.value)});
+function point(e){let r=screenCanvas.getBoundingClientRect();
+ return cursor={x:Math.round((e.clientX-r.left)*65535/r.width),y:Math.round((e.clientY-r.top)*65535/r.height)}}
+let drag=false,last=0;
+screenCanvas.onpointerdown=e=>{if(control&&e.isPrimary){screenCanvas.setPointerCapture(e.pointerId);drag=true;cmd('down',point(e))}};
+screenCanvas.onpointermove=e=>{if(control&&drag&&e.isPrimary&&performance.now()-last>30){last=performance.now();cmd('move',point(e))}};
+screenCanvas.onpointerup=e=>{if(drag&&e.isPrimary){drag=false;cmd('up',point(e))}};
+function release(){drag=false;if(live)cmd('release')}
+screenCanvas.onpointercancel=release;window.onblur=release;
+document.onvisibilitychange=()=>{if(document.hidden&&running)$('stop').click()};
+$('right').onclick=()=>cmd('right',cursor);
+for(const id of ['up','down'])$(id).onclick=()=>cmd('wheel',{...cursor,up:id==='up'});
+$('keyboard').onclick=()=>{$('keys').hidden=!$('keys').hidden};
+for(const [row,first] of [['1234567890',2],['QWERTYUIOP',16],['ASDFGHJKL',30],['ZXCVBNM',44]]){
+ const line=document.createElement('div');$('keys').append(line);
+ [...row].forEach((ch,i)=>{const b=document.createElement('button');b.textContent=ch;b.onclick=()=>cmd('key',{scan:first+i,shift});line.append(b)})
+}
+const line=document.createElement('div');$('keys').append(line);
+for(const [name,scan] of [['Esc',1],['Shift',0],['Пробел',57],['⌫',14],['Enter',28]]){
+ const b=document.createElement('button');b.textContent=name;if(scan===57)b.className='wide';
+ b.onclick=()=>{if(scan)cmd('key',{scan});else{shift=!shift;b.style.background=shift?'#5764ed':''}};line.append(b)
+}
+</script></html>

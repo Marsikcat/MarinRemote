@@ -11,7 +11,8 @@ key (it never goes to GitHub).
 Release notes come from the "## X.Y.Z" section of CHANGELOG.md. Assets:
 
     MarinRemote-Setup-X.Y.Z.exe       the installer people download and the app updates itself with
-    MarinRemote-Setup-X.Y.Z.exe.sig   its signature — the app installs only signed updates
+    MarinRemote-Setup-X.Y.Z.exe.sig   its signature – the app installs only signed updates
+    MarinRemote-Android-X.Y.Z.pyz     optional touch viewer with its own .sig
 
 Needs git and the GitHub CLI logged in (gh auth login).
 """
@@ -28,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sign  # noqa: E402
+import build_mobile  # noqa: E402
 from marinremote import signing  # noqa: E402
 from marinremote.config import RELEASE_KEY, REPO  # noqa: E402
 
@@ -72,10 +74,14 @@ def main():
     if args.dry_run:
         return
 
-    signatures = sign.sign_files([installer], key)
+    assets = [installer, build_mobile.build()]
+    signatures = sign.sign_files(assets, key)
+    for artifact, signature in zip(assets, signatures, strict=True):
+        signing.verify(RELEASE_KEY, artifact.name, artifact, signature.read_text(encoding="utf-8"))
+    notes += f"\n\n[Клиент для Android и инструкция](https://github.com/{REPO}/blob/{tag}/mobile/README.md)\n"
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as f:
         f.write(notes)
-    cmd = ["gh", "release", "create", tag, *map(str, [installer] + signatures), "--repo", REPO, "--target", sha,
+    cmd = ["gh", "release", "create", tag, *map(str, assets + signatures), "--repo", REPO, "--target", sha,
            "--title", f"MarinRemote {version}", "--notes-file", f.name]
     if args.draft:
         cmd.append("--draft")

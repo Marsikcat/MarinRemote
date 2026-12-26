@@ -91,6 +91,7 @@ class HostCore:
         self.limiter = limiter or Limiter(settings.folder / "auth_state.json")
         self.gate = gate or PromptGate()
         self.tokens = tokens or ResumeTokens()
+        self.rooms = {}
         self.sessions = {}           # sid -> HostSession
         self.services = []           # video, input, files…: on_message / on_datagram / on_stream / ended
         self._asks = {}              # request id -> the asking task (cancelled by kill_all)
@@ -107,10 +108,17 @@ class HostCore:
     async def login(self, s, hello):
         """Let `s` in (True) or turn it away (False, the connection is closed)."""
         s.name = hello["name"]
+        s.caps = hello.get("caps", [])
+        s.start_options = hello.get("start", {})
+        s.room = s.start_options.get("room") if hello["want"] == [P.WATCH] else None
+        if s.room is not None and (not isinstance(s.room, str) or s.room not in self.rooms
+                                   or "watch.group" not in s.caps):
+            await s.refuse("room")
+            return False
         via = path_info(s.conn)
         if hello["resume"] and not hello["pair"] and s.key not in (self.s["blocked"] or {}) \
                 and self.s["allow_incoming"]:
-            entry = self.tokens.use(s.key, hello["resume"])
+            entry = self.tokens.use(s.key, hello["resume"], s.room)
             if entry is not None:
                 old = self.sessions.get(entry["sid"])
                 if old is not None:
@@ -183,7 +191,7 @@ class HostCore:
         request = {"id": rid, "key": s.key, "fp": s.fp, "name": s.name, "want": hello["want"],
                    "record": dict(record) if record else None, "remember": hello["remember"],
                    "password_given": bool(hello["password"]), "timeout": timeout,
-                   "pair": pair, "unattended": bool(self.s["unattended"]), **path_info(s.conn)}
+                   "room": s.room, "pair": pair, "unattended": bool(self.s["unattended"]), **path_info(s.conn)}
         self.journal.write("request", s.key, name=s.name, want=hello["want"], via=request["via"],
                            relay=request["via_relay"], pair=bool(pair) or None)
         self.gate.begin(s.key)
@@ -255,12 +263,18 @@ class HostCore:
                           P.CLOSE_NORMAL, "paired")
 
     async def _admit(self, s, rights, how, granted=None):
+        if s.room:
+            from ..party import MAX_GUESTS
+            party = self.rooms.get(s.room)
+            if not party or len(party.members) >= MAX_GUESTS:
+                await s.refuse("room")
+                return False
         s.sid = secrets.token_hex(8)
         s.rights, s.how, s.started = list(rights), how, time.time()
         s.granted = P.clean_rights(set(s.rights) | set(granted or ()))
-        token = self.tokens.issue(s.key, s.rights, s.sid, s.granted)
+        token = self.tokens.issue(s.key, s.rights, s.sid, s.granted, s.room)
         record = (self.s["trusted"] or {}).get(s.key)
-        await s.write({"t": "auth", "ok": True, "sid": s.sid, "rights": s.rights, "resume": token,
+        await s.write({"t": "auth", "ok": True, "sid": s.sid, "rights": s.rights, "resume": token, "caps": s.caps, "room": s.room,
                        "remembered": record.get("mode") if record else None,
                        "host": {"name": self.s["name"], "ver": VERSION, "relay": self.node.addr["relay"],
                                 "addrs": self.node.addr["addrs"]}})

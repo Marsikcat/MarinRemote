@@ -17,8 +17,11 @@ import os
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QInputDialog, QMenu, QMessageBox,
-                               QStackedWidget, QVBoxLayout, QWidget)
+                               QStackedWidget, QVBoxLayout, QWidget, QSlider, QSizePolicy)
 
+from ..audio import AudioClient
+from ..images import ImageClient, send_image, send_text
+from .diagnostics import Diagnostics
 from ..codes import fingerprint
 from ..host.clipboard import MAX_TEXT as MAX_CLIP
 from ..host.capture import QUALITY
@@ -80,6 +83,8 @@ WARNINGS = {
 
 class SessionWindow(QWidget):
     chat_requested = Signal(dict)
+    audio_failed = Signal(str)
+    image_arrived = Signal(object, bytes)
     finished = Signal(str)              # the remote key, when the window closes
     full_requested = Signal()           # Ctrl+Alt+Enter caught by the keyboard hook
 
@@ -89,6 +94,8 @@ class SessionWindow(QWidget):
         self.target = dict(target)
         self.key = target["id"]
         self.want = list(want)
+        self.profile = (settings["contacts"].get(self.key) or {}).get("profile", {})
+        self.extra_monitors = {}
         self.video_state = {}
         self._had_control = False        # to tell the viewer when the host takes control back or returns it
         self._last_state = None
@@ -104,15 +111,24 @@ class SessionWindow(QWidget):
         lay.setSpacing(0)
         self.bar = QFrame()
         self.bar.setObjectName("TopBar")
-        b = QHBoxLayout(self.bar)
-        b.setContentsMargins(14, 6, 10, 6)
+        rows = QVBoxLayout(self.bar)
+        rows.setContentsMargins(12, 4, 10, 4)
+        rows.setSpacing(3)
+        b, actions = QHBoxLayout(), QHBoxLayout()
+        rows.addLayout(b)
+        rows.addLayout(actions)
         self.dot = dot(YELLOW, 10)
         b.addWidget(self.dot)
         self.title = label("", "h2")
+        self.title.setMaximumWidth(195)
+        self.title.setTextFormat(Qt.PlainText)
         b.addWidget(self.title)
         self.sub = label("", "muted")
+        self.sub.setMinimumWidth(0)
+        self.sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         b.addWidget(self.sub, 1)
         self.monitor_box = QComboBox()
+        self.monitor_box.setMaximumWidth(185)
         self.monitor_box.setToolTip("Какой экран удалённого ПК показывать")
         self.monitor_box.activated.connect(self._monitor_chosen)
         self.quality_box = QComboBox()
@@ -129,7 +145,7 @@ class SessionWindow(QWidget):
                                    "Чтобы вернуть их своему ПК, щёлкните вне окна или выключите это.")
         self.keys_btn.setCheckable(True)
         self.keys_btn.setChecked(True)
-        self.clip_btn = button("Буфер обмена", "small", tip="Скопированный здесь текст вставляется там, и наоборот.\n"
+        self.clip_btn = button("Буфер обмена", "small", tip="Скопированный здесь текст или снимок вставляется там, и наоборот.\n"
                                                            "Уходит только то, что скопировано во время сеанса.")
         self.clip_btn.setCheckable(True)
         self.clip_btn.setChecked(True)
@@ -145,6 +161,9 @@ class SessionWindow(QWidget):
         self.power_btn.setMenu(self.power_menu)
         self.files_btn = button("Файлы", "small", self.open_files,
                                 tip="Файлы этого и удалённого ПК; файлы можно и просто перетащить на картинку")
+        self.extra_btn = button("＋", "small", self._extra_monitor, tip="Другой монитор в отдельном окне")
+        self.extra_btn.hide()
+        self.audio_failed.connect(self._audio_error)
         self.stats_btn = button("Статистика", "small", self._toggle_stats)
         self.chat_btn = button("Чат", "small", lambda: self.chat_requested.emit(self.target),
                                tip="Чат и совместный просмотр видео")
@@ -154,12 +173,31 @@ class SessionWindow(QWidget):
         self.save_btn = button("Сохранить в контакты", "small", self._save_contact)
         self.retry_btn = button("Подключиться снова", "small", self._retry)
         self.leave_btn = button("Отключить", "danger", self.close)
-        for w in (self.monitor_box, self.quality_box, self.control_btn, self.keys_btn, self.clip_btn,
+        for w in (self.monitor_box, self.extra_btn, self.quality_box, self.control_btn, self.keys_btn, self.clip_btn,
                   self.files_btn, self.chat_btn, self.power_btn, self.stats_btn, self.full_btn,
                   self.save_btn, self.retry_btn, self.leave_btn):
             w.setFocusPolicy(Qt.NoFocus)        # keys stay with the picture (and the remote PC)
-            b.addWidget(w)
+            row = b if w in (self.power_btn, self.save_btn, self.retry_btn, self.leave_btn,
+                             self.full_btn, self.stats_btn) else actions
+            row.addWidget(w)
+        actions.addStretch()
         lay.addWidget(self.bar)
+        self.sound_bar = QFrame()
+        sound = QHBoxLayout(self.sound_bar)
+        sound.setContentsMargins(14, 3, 10, 3)
+        self.listen = button("Звук ПК", "small")
+        self.listen.setCheckable(True)
+        self.listen.setChecked(True)
+        self.listen.clicked.connect(lambda on: self.node.net.call(self.audio.configure, on))
+        sound.addWidget(self.listen)
+        self.volume = QSlider(Qt.Horizontal)
+        self.volume.setRange(0, 100)
+        self.volume.setValue(75)
+        self.volume.setMaximumWidth(115)
+        self.volume.valueChanged.connect(self._volume)
+        sound.addWidget(self.volume)
+        sound.addStretch()
+        b.insertWidget(3, self.sound_bar)
         # Input restrictions last until the host says they are gone. A transfer/rights notice
         # must not replace them and let its timer hide the reason the PC stopped responding.
         self.input_warning = note("", "Warning")
@@ -190,7 +228,10 @@ class SessionWindow(QWidget):
         v.addWidget(self.info)
         v.addStretch(2)
         self.stack.addWidget(status)
+        self.diagnostic = Diagnostics(self)
         self.decoder = Decoder()
+        self.decoder.hardware = self.profile.get("hardware", True)
+        self.decoder.fallback = lambda: self.session.post({"t": "video.codec", "codec": "h264"})
         self.video = VideoWidget(self.decoder)
         self.video.installEventFilter(self)
         self.stack.addWidget(self.video)
@@ -206,6 +247,11 @@ class SessionWindow(QWidget):
         self.file_manager = None
         self.board = QtClipboard()
         self.board.on_change = self._local_clip
+        self.board.image_enabled = lambda: (self.session is not None and self.session.state == "connected"
+                                            and "clipboard" in self.session.rights and "clip.png" in self.session.caps
+                                            and self.clip_btn.isChecked())
+        self.board.on_image = self._local_image
+        self.image_arrived.connect(self._remote_image)
         self._hooked = None
         self.setAcceptDrops(True)
         self._start(password)
@@ -221,6 +267,13 @@ class SessionWindow(QWidget):
         self.bridge.received.connect(self._on_message)
         self.session = ViewerSession(self.node, self.target, self.want, self.s["name"], self.bridge,
                                      password=password)
+        self.session.start_options = {"quality": self.profile.get("quality", "auto"),
+                                      "codec": self.profile.get("codec", "auto"),
+                                      "monitor": self.target.get("monitor")}
+        ImageClient(self.session, lambda data, s=self.session: self.image_arrived.emit(s, data))
+        self.audio = AudioClient(self.session, self.audio_failed.emit)
+        self.audio.enabled = self.listen.isChecked()
+        self.audio.volume = self.volume.value()
         self.rx = VideoReceiver(self.session, self.decoder)
         self.input = InputSender(self.session)
         self.files = FileClient(self.session, self.s.folder / "transfers.json")
@@ -265,6 +318,9 @@ class SessionWindow(QWidget):
         for w in (self.control_btn, self.keys_btn):
             w.setVisible(watching and "control" in session.rights)
         self.files_btn.setVisible(st in ("connected", "reconnecting") and "files" in session.rights)
+        self.sound_bar.setVisible(st == "connected" and "audio" in session.rights and "audio.opus" in session.caps)
+        self.extra_btn.setVisible(watching and self.monitor_box.count() > 1 and
+                                  "monitor.start" in session.caps and "monitor" not in self.target)
         self.power_btn.setVisible(st == "connected" and "control" in session.rights)
         self.clip_btn.setVisible(st in ("connected", "reconnecting") and "clipboard" in session.rights)
         self.monitor_box.setVisible(watching and self.monitor_box.count() > 1)
@@ -314,6 +370,8 @@ class SessionWindow(QWidget):
             i = self.monitor_box.findData(msg.get("current"))
             self.monitor_box.setCurrentIndex(max(0, i))
             self.monitor_box.setVisible(self.monitor_box.count() > 1)
+            self.extra_btn.setVisible(self.monitor_box.count() > 1 and "monitor.start" in session.caps
+                                      and "monitor" not in self.target)
         elif t == "video.state":
             self.video_state = msg
             state = msg.get("state")
@@ -331,7 +389,7 @@ class SessionWindow(QWidget):
             self.video.set_cursor(msg)
         elif t == "clip":
             text = msg.get("text")
-            if self.clip_btn.isChecked() and isinstance(text, str) and 0 < len(text) <= MAX_CLIP:
+            if 'clipboard' in session.rights and self.clip_btn.isChecked() and isinstance(text, str) and 0 < len(text) <= MAX_CLIP:
                 self.board.set_text(text)
         elif t == "warn":
             code = msg.get("code")
@@ -377,7 +435,37 @@ class SessionWindow(QWidget):
     def _quality_chosen(self, index):
         self.session.post({"t": "video.quality", "preset": self.quality_box.itemData(index)})
 
+    def _audio_error(self, reason):
+        self.listen.setChecked(False)
+        self.node.net.call(self.audio.configure, False)
+        self._note("Звук недоступен. Проверьте устройство вывода на " +
+                   ("удалённом ПК." if reason == "capture" else "этом ПК."))
+
+    def _volume(self, value):
+        self.audio.volume = value
+        if self.audio.output:
+            self.audio.output.volume = value
+
+    def _extra_monitor(self):
+        menu = QMenu(self)
+        for i in range(self.monitor_box.count()):
+            if i != self.monitor_box.currentIndex():
+                menu.addAction(self.monitor_box.itemText(i),
+                               lambda _=False, n=i: self._show_monitor(self.monitor_box.itemData(n)))
+        menu.exec(self.extra_btn.mapToGlobal(self.extra_btn.rect().bottomLeft()))
+
+    def _show_monitor(self, monitor):
+        if monitor not in self.extra_monitors:
+            # Separate view-only session, normal host approval and independent adaptation.
+            win = SessionWindow(self.s, self.node, {**self.target, "monitor": monitor}, ["view"])
+            win.finished.connect(lambda _: self.extra_monitors.pop(monitor, None))
+            win.chat_requested.connect(self.chat_requested.emit)
+            self.extra_monitors[monitor] = win
+        self.extra_monitors[monitor].showNormal()
+        self.extra_monitors[monitor].raise_()
+
     def _toggle_stats(self):
+        self.diagnostic.setVisible(self.stats_btn.isChecked())
         self.video.show_stats = self.stats_btn.isChecked()
         self._tick()
         self.video.update()
@@ -431,11 +519,20 @@ class SessionWindow(QWidget):
         return True
 
     # ── the clipboard ───────────────────────────────────────────────
+    def _local_image(self, data):
+        if self.session and self.session.state == "connected" and self.clip_btn.isChecked():
+            self.node.net.call(send_image, self.session, data)
+
+    def _remote_image(self, session, data):
+        if (session is self.session and session.state == "connected" and "clipboard" in session.rights
+                and self.clip_btn.isChecked()):
+            self.board.set_image(data)
+
     def _local_clip(self, text):
         s = self.session
         if (s is not None and s.state == "connected" and "clipboard" in s.rights and self.clip_btn.isChecked()
                 and len(text) <= MAX_CLIP):
-            s.post({"t": "clip", "text": text})
+            self.node.net.call(send_text, s, text)
 
     # ── files ───────────────────────────────────────────────────────
     def open_files(self):
@@ -561,13 +658,20 @@ class SessionWindow(QWidget):
             fps = (self.video.painted - painted0) / dt
             mbit = (self.rx.bytes - bytes0) * 8 / dt / 1e6
             self._stats_mark = (now, self.rx.frames, self.rx.bytes, self.video.painted)
+            if "metrics" in session.caps and self.rx.frames - frames0 >= 10:
+                session.post({"t": "video.report", "decode_ms": round(self.decoder.decode_ms, 2)})
             vs = self.video_state
             w, h = self.video.source_size()
             lat = self.video.latency()
+            if self.audio.output and self.clock_samples:
+                self.audio.output.offset = self.video.clock_offset
+                self.audio.output.latency = min(lat or 0, 180)
             lines = [f"{w}×{h} · {fps:.0f} к/с · {mbit:.1f} Мбит/с",
                      f"RTT {p.get('rtt', '?')} мс · {via}"
                      + (f" · задержка ≈{lat:.0f} мс" if lat is not None else ""),
                      f"{vs.get('encoder', '?')} · {vs.get('capture', '?')} · декодер {self.decoder.decode_ms:.1f} мс"]
+            hw = "D3D11" if self.decoder.accelerated else "CPU"
+            lines.append(f"{vs.get('codec', 'h264').upper()} · {hw}")
             if vs.get("quality") == "auto" and vs.get("step") is not None:
                 lines.append(f"авто: {vs.get('fps')} к/с, до {vs.get('kbps', 0) // 1000} Мбит/с")
             self.video.stats = "\n".join(lines)
@@ -585,6 +689,9 @@ class SessionWindow(QWidget):
     def closeEvent(self, e):
         self.timer.stop()
         self.clock_timer.stop()
+        self.diagnostic.close()
+        for w in list(self.extra_monitors.values()):
+            w.close()
         if self._hooked is not None:
             KeyboardHook.get().unregister(self._hooked)
             self._hooked = None

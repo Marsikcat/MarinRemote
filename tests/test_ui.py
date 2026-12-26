@@ -63,6 +63,25 @@ def pump(app, cond, timeout=5):
         time.sleep(0.01)
 
 
+def test_connect_page_fits_and_audio_requires_explicit_consent(app, window):
+    win, node, approver, _ = window
+    win.resize(980, 700)
+    win.nav.button(1).click()
+    app.processEvents()
+    assert win.stack.currentWidget().horizontalScrollBar().maximum() == 0
+    assert not win.want_boxes["audio"].isChecked()
+    answer = node.net.submit(approver.ask(dict(REQUEST, want=["view", "audio"])))
+    pump(app, lambda: 7 in win.dialogs)
+    dlg = win.dialogs[7]
+    assert not dlg.boxes["audio"].isChecked()
+    dlg.boxes["audio"].setChecked(True)
+    dlg.boxes["view"].setChecked(False)
+    assert not dlg.boxes["audio"].isChecked()
+    dlg.boxes["view"].setChecked(True)
+    dlg._allow()
+    assert answer.result(5)["rights"] == ["view"]
+
+
 def test_main_window_and_the_question_round_trip(app, window):
     win, node, approver, journal = window
     for b in win.nav.buttons():

@@ -34,8 +34,16 @@ class InputSender:
     def connected(self, session):
         if self._task is not None:
             self._task.cancel()
-        self._queue = asyncio.Queue()
+        self._queue = asyncio.Queue(512)
         self._task = self.net.spawn(self._writer(session.conn, session.sid, self._queue))
+        with self._lock:
+            self.keys.clear()
+            self.buttons.clear()
+
+    def disconnected(self, session):
+        if self._task is not None:
+            self._task.cancel()
+        self._task = self._queue = None
         with self._lock:
             self.keys.clear()
             self.buttons.clear()
@@ -47,27 +55,32 @@ class InputSender:
         return False
 
     async def _writer(self, conn, sid, queue):
-        """One input stream for the session, opened again if it breaks."""
-        while True:
-            try:
-                stream = await conn.open_uni()
-                await stream.set_priority(3)
-                await stream.write_all(P.stream_header("input", sid))
-                while True:
-                    batch = [await queue.get()]
-                    while not queue.empty():
-                        batch.append(queue.get_nowait())
-                    await stream.write_all(b"".join(P.line(e) for e in batch))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                if self.session.conn is not conn:
-                    return
-                await asyncio.sleep(0.2)
+        """Open lazily. A broken ordered stream must never lose a key-up silently."""
+        try:
+            stream = None
+            while True:
+                batch = [await queue.get()]
+                if stream is None:
+                    stream = await conn.open_uni()
+                    await stream.set_priority(3)
+                    await stream.write_all(P.stream_header("input", sid))
+                while len(batch) < 64 and not queue.empty():
+                    batch.append(queue.get_nowait())
+                await stream.write_all(b"".join(P.line(e) for e in batch))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if self.session.conn is conn:
+                self.session._close_conn(conn, P.CLOSE_IDLE, "input stream lost")
 
     def _put(self, ev):
         if self._queue is not None:
-            self._queue.put_nowait(ev)
+            try:
+                self._queue.put_nowait(ev)
+            except asyncio.QueueFull:
+                # Never drop a key-up and then continue injecting stale actions.
+                self.session._close_conn(self.session.conn, P.CLOSE_IDLE, 'input backlog')
+                self.disconnected(self.session)
 
     # ── any thread ──────────────────────────────────────────────────
     def _next(self):

@@ -168,20 +168,20 @@ class ResumeTokens:
     def _h(token):
         return hashlib.sha256(token.encode()).hexdigest()
 
-    def issue(self, key, rights, sid, granted=None):
+    def issue(self, key, rights, sid, granted=None, room=None):
         """`granted`: what the session was let in with, if the host has taken some of it back."""
         self.revoke_session(sid)
         token = secrets.token_urlsafe(32)
-        self.items[self._h(token)] = {"key": key, "rights": list(rights), "sid": sid, "until": None,
+        self.items[self._h(token)] = {"key": key, "rights": list(rights), "sid": sid, "until": None, "room": room,
                                       "granted": list(rights if granted is None else granted)}
         return token
 
-    def use(self, key, token):
+    def use(self, key, token, room=None):
         """The entry (consumed) if this key may come back with this token, else None."""
         self._prune()
         h = self._h(token)
         entry = self.items.get(h)
-        if entry is None or entry["key"] != key:
+        if entry is None or entry["key"] != key or entry.get("room") != room:
             return None
         del self.items[h]
         return entry

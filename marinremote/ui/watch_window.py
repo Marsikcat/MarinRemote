@@ -7,6 +7,8 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QHBoxLayout, QLineEdit, QScrollArea, QSizePolicy,
                                QStackedWidget, QVBoxLayout, QWidget)
 
+from ..audio import VoiceClient
+from .watch_features import WatchFeatures, LOCAL
 from ..codes import fingerprint
 from ..protocol import WATCH, clean_text
 from ..viewer.session import ViewerSession
@@ -42,7 +44,9 @@ class ChatBridge(ViewerBridge):
             self.received.emit(session, data)
 
 
-class WatchWindow(QWidget):
+class WatchWindow(QWidget, WatchFeatures):
+    voice_packet = Signal(bytes)
+    voice_failed = Signal(str)
     finished = Signal(str)
 
     def __init__(self, settings, node, target, *, service=None, sid=None):
@@ -52,6 +56,7 @@ class WatchWindow(QWidget):
         self.setWindowIcon(icons.app_icon())
         self.resize(1120, 710)
         self.setMinimumSize(780, 485)
+        self.node = node
         self.key = target["id"]
         self.name = target.get("name") or fingerprint(self.key)
         self.sid, self.service, self.session = sid, service, None
@@ -59,6 +64,7 @@ class WatchWindow(QWidget):
         self.closing = False
         self.was_maximized = False
         self.room = Room(self._post, self._room_event, host=service is not None)
+        self.init_features(settings, target)
         self._layout(settings.folder)
         if service:
             self._connected(True, "В чате")
@@ -67,6 +73,7 @@ class WatchWindow(QWidget):
             self.bridge.state.connect(self._state)
             self.bridge.received.connect(self._incoming)
             self.session = ViewerSession(node, target, [WATCH], settings["name"], self.bridge)
+            self.voice_client = VoiceClient(self.session, self.voice_packet.emit)
             self._connected(False, "Подключаемся…")
             self.session.start()
 
@@ -90,7 +97,7 @@ class WatchWindow(QWidget):
         top = QHBoxLayout()
         self.offer_text = plain("", None, True)
         top.addWidget(self.offer_text, 1)
-        self.accept = button("Смотреть", "success", lambda: self.room.answer(True))
+        self.accept = button("Смотреть", "success", self._accept_invite)
         self.cancel = button("Отклонить", "secondary", lambda: self.room.answer(False))
         top.addWidget(self.accept)
         top.addWidget(self.cancel)
@@ -111,11 +118,16 @@ class WatchWindow(QWidget):
         center.setContentsMargins(30, 20, 30, 20)
         center.setSpacing(14)
         center.addStretch(1)
+        if self.organizer:
+            guide = "Скопируйте приглашение и отправьте друзьям. Когда они войдут, выберите видео в чате или очереди."
+        elif self.party:
+            guide = "Добавляйте ссылки в очередь. Когда организатор предложит видео, нажмите «Смотреть»."
+        else:
+            guide = "Вставьте ссылку в чат и нажмите «Смотреть вместе». Плеер откроется после подтверждения."
         for text, css in (
                 ("▶", "font-size: 34pt; color: #8992ff"),
                 ("Смотреть вместе", "font-size: 20pt; font-weight: 700; color: #ffffff"),
-                ("Вставьте ссылку в чат и нажмите «Смотреть вместе». "
-                 "Плеер откроется у обоих после подтверждения.", "font-size: 12pt; color: #dadce5"),
+                (guide, "font-size: 12pt; color: #dadce5"),
                 ("Подойдут сайты с обычным видеоплеером и прямые ссылки на видео и аудио. "
                  "Для платного контента каждому нужен свой доступ.", "color: #a4a8ba")):
             lb = plain(text, wrap=True)
@@ -159,6 +171,7 @@ class WatchWindow(QWidget):
         self.chat.setFixedWidth(326)
         chat.addWidget(label("ЧАТ", "caption"))
         chat.addWidget(label("Переписка хранится только до закрытия окна.", "hint", wrap=True))
+        self.feature_bar(chat)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -176,8 +189,9 @@ class WatchWindow(QWidget):
         self.edit.setMaxLength(MAX_TEXT)
         self.edit.returnPressed.connect(self._chat)
         self.submit = button("Отправить", None, self._chat)
-        self.watch_now = button("▶  Смотреть вместе", "success", self._share,
-                                tip="Отправить ссылку и сразу пригласить собеседника")
+        guest = self.party and not self.organizer
+        self.watch_now = button("＋ В очередь" if guest else "▶ Смотреть вместе", "success", self._share,
+                                tip="Отправить ссылку в чат и очередь" if guest else "Отправить ссылку и приглашение")
         self.watch_now.hide()
         self.edit.textChanged.connect(self._update_share)
         chat.addWidget(self.edit)
@@ -211,12 +225,14 @@ class WatchWindow(QWidget):
 
     def _connected(self, live, status):
         self.live = live
+        self._availability()
         self.status.setText(status)
-        self.title.setText(f"{self.name[:32]}  ·  {fingerprint(self.key)}")
-        self.setWindowTitle(f"Чат с {self.name} — MarinRemote")
+        self.title.setText(f"{self.name[:32]} · {fingerprint(self.key)}")
+        self.setWindowTitle("Моя комната – MarinRemote" if self.organizer else f"Чат с {self.name} – MarinRemote")
         for widget in (self.submit, self.edit, self.scroll, self.watch_now):
             widget.setEnabled(live)
         if not live:
+            self._remember_position(True)
             self.room.pending = None
             self.room.reset()
             self.invite.hide()
@@ -248,7 +264,8 @@ class WatchWindow(QWidget):
 
     def receive(self, data, rtt=0):
         if self.live and not self.closing:
-            self.room.receive(data, rtt)
+            if not self._feature_message(data):
+                self.room.receive(data, rtt)
 
     def _chat(self):
         if self.live and self.edit.text().strip():
@@ -269,8 +286,8 @@ class WatchWindow(QWidget):
         box, lay = card("Row", (10, 9, 10, 9), 5)
         box.setStyleSheet("#Row { background: " + (T.c["accent_soft"] if mine else T.c["input"]) +
                           "; border-radius: 9px; }")
-        author = "Вы" if mine else self.name[:22]
-        lay.addWidget(plain(f"{author}   ·   {time.strftime('%H:%M')}", "hint"))
+        author = "Вы" if mine else "Комната" if self.party else self.name[:22]
+        lay.addWidget(plain(f"{author} · {time.strftime('%H:%M')}", "hint"))
         msg = plain(body, wrap=True)
         msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
         msg.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -280,7 +297,18 @@ class WatchWindow(QWidget):
             caption = "▶  Смотреть вместе" if len(urls) == 1 else f"▶  Смотреть вместе · ссылка {i}"
             play = button(caption, None, lambda _=False, u=url: self._offer(u))
             play.setToolTip(urlsplit(url).hostname)
-            lay.addWidget(play)
+            caps = self.session.caps if self.session else self.peer_caps
+            if self.organizer or "watch.group" in caps:
+                line = QHBoxLayout()
+                if not self.party or self.organizer:
+                    line.addWidget(play, 1)
+                else:
+                    play.deleteLater()
+                line.addWidget(button("＋ В очередь" if self.party and not self.organizer else "＋", "small",
+                                      lambda _=False, u=url: self._queue_url(u), tip="В общую очередь"))
+                lay.addLayout(line)
+            else:
+                lay.addWidget(play)
         if self.messages.count() > 150:
             self.messages.takeAt(0).widget().deleteLater()
         self.messages.insertWidget(self.messages.count() - 1, box)
@@ -289,9 +317,21 @@ class WatchWindow(QWidget):
 
     def _offer(self, url):
         if self.live:
+            if self.party and not self.organizer:
+                self._queue_url(url)
+                self.status.setText("Добавлено в очередь организатора")
+                return
+            if self.organizer and not self.members:
+                self.status.setText("Пригласите участников в комнату")
+                return
+            if url.startswith(LOCAL) and url not in self.local_media:
+                self.status.setText("Выберите местный файл в меню действий")
+                return
             if self.room.pending:
                 self.status.setText("Сначала ответьте на текущее приглашение")
             else:
+                if self.organizer and self.room.active:
+                    self.room.stop()
                 self.room.offer(url)
 
     def _room_event(self, action, data):
@@ -305,6 +345,8 @@ class WatchWindow(QWidget):
             host = urlsplit(data).hostname
             self.offer_text.setText(f"Ждём ответа на приглашение · {host}" if mine else
                                     f"{self.name} предлагает посмотреть вместе · {host}")
+            if data.startswith(LOCAL):
+                self.offer_text.setText("Локальное видео · у каждого своя копия файла")
             self.offer_url.setText(data)
             self.offer_url.setCursorPosition(0)
             self.accept.setVisible(not mine)
@@ -315,14 +357,23 @@ class WatchWindow(QWidget):
             self.status.setText("Приглашение отменено")
         elif action == "open":
             self.invite.hide()
-            self.status.setText(urlsplit(data).hostname)
+            self.status.setText("Локальное видео" if data.startswith(LOCAL) else urlsplit(data).hostname)
             self.stage.setCurrentWidget(self.player)
             self.controls.show()
             self._waiting("Загружаем страницу…")
             try:
-                self.player.open(data)
+                self._start_position(data)
+                if data.startswith(LOCAL):
+                    path = self.local_media.get(data)
+                    if not path:
+                        raise OSError("Выберите свою копию фильма")
+                    self.player.open_file(path)
+                else:
+                    self.player.open(data)
             except OSError as exc:
                 self._error(str(exc))
+        elif action == "before_stop":
+            self._remember_position(True)
         elif action == "stop":
             self._stop_player()
             self.status.setText("В чате")
@@ -330,6 +381,8 @@ class WatchWindow(QWidget):
             self.player.command("apply", **vars(data))
         elif action == "blocked":
             self.media_status.setText("Нажмите воспроизведение на самом сайте, затем «Сверить».")
+        elif action == "buffering":
+            self.media_status.setText("Видео загружается. Для остальных включена пауза.")
         elif action == "hold":
             self.media_status.setText("На паузе. Ждём, пока собеседник запустит видео на сайте.")
 
@@ -367,6 +420,10 @@ class WatchWindow(QWidget):
                           if kind != "failed" else "Если видео не появится, проверьте ссылку и доступ к сайту.")
         elif kind == "sample":
             self.room.sample(data.get("media"))
+            if self.resume_at and self.room.last and self.room.duration and self.room.leader:
+                self.room.control(self.resume_at - self.room.last.at)
+                self.resume_at = None
+            self._remember_position()
             m = self.room.last
             if m:
                 if not self.play.isEnabled() or (m.playing and not self.room.expected):
@@ -381,9 +438,14 @@ class WatchWindow(QWidget):
 
     def closeEvent(self, event):
         self.closing = True
+        self._remember_position(True)
+        self._stop_voice()
+        self.reaction.hide()
         self.player.stop()
         if self.session:
             self.session.stop()
+        elif self.organizer:
+            self.service.close(self.party)
         elif self.live:
             self.service.core.disconnect(self.sid)
         self.finished.emit(self.sid or self.key)

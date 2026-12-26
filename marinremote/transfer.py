@@ -57,7 +57,7 @@ async def hash_prefix(f, n, h):
         left -= len(data)
 
 
-async def send_file(f, offset, size, stream, h, progress=None):
+async def send_file(f, offset, size, stream, h, progress=None, flow=None):
     """Bytes [offset, size) of `f` onto `stream`; `h` gets the whole file. progress(sent)."""
     await hash_prefix(f, offset, h)
     left = size - offset
@@ -65,7 +65,10 @@ async def send_file(f, offset, size, stream, h, progress=None):
         data = await asyncio.to_thread(_read_hash, f, min(CHUNK, left), h)
         if not data:
             raise EOFError("the file got shorter while it was being sent")
-        await stream.write_all(data)
+        if flow:
+            await flow.write_bulk(stream, data)
+        else:
+            await stream.write_all(data)
         left -= len(data)
         if progress is not None:
             progress(len(data))

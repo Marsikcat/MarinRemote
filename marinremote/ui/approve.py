@@ -60,6 +60,9 @@ class ApproveDialog(QDialog):
         info = label(" · ".join(who), "muted", wrap=True)
         info.setTextFormat(Qt.RichText)
         lay.addWidget(info)
+        if request.get("room"):
+            lay.addWidget(label("Запрос на вход в вашу групповую комнату. Участник увидит имена, "
+                                "новые сообщения, очередь и приглашения. Он сможет слушать голосовой чат.", "hint", wrap=True))
         if watch:
             lay.addWidget(label("Вы сможете переписываться и вместе управлять плеером. "
                                 "Каждую ссылку вы открываете сами. Экран, мышь, клавиатура, "
@@ -86,11 +89,11 @@ class ApproveDialog(QDialog):
         lay.addSpacing(4)
         lay.addWidget(label("Разрешить:", "caption"))
         self.boxes = {}
-        want = request.get("want") or []
+        self._requested = want = request.get("want") or []
         for r in ([WATCH] if watch else RIGHTS):
             cb = QCheckBox(RIGHT_NAMES[r])
             cb.setEnabled(r in want)
-            cb.setChecked(r in want)
+            cb.setChecked(r in want and r != 'audio')
             if r not in want:
                 cb.setToolTip("Устройство этого не просит")
             self.boxes[r] = cb
@@ -155,8 +158,11 @@ class ApproveDialog(QDialog):
 
     def _view_toggled(self, on):
         """Control without seeing the screen makes no sense."""
+        for key in ("audio", "control"):
+            self.boxes[key].setEnabled(on and key in self._requested)
         if not on:
             self.boxes["control"].setChecked(False)
+            self.boxes["audio"].setChecked(False)
 
     def _tick(self):
         left = self.deadline - time.monotonic()

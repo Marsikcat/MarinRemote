@@ -7,6 +7,7 @@ The clipboard itself belongs to the user's session (Qt here, a helper process in
 is reached through `board`: set_text(text) from any thread, on_change(text) called on a change.
 """
 
+from ..images import send_image, receive_image, send_text, accept_text
 from .core import Service
 
 MAX_TEXT = 1_000_000
@@ -21,7 +22,16 @@ class ClipboardService(Service):
         self.core, self.net = core, core.net
         self.board = board
         self.sessions = {}
+        board.image_enabled = lambda: bool(self.sessions)
+        board.on_image = lambda data: self.net.call(self._image, data)
         board.on_change = lambda text: self.net.call(self._local_changed, text)
+
+    def _image(self, data):
+        for s in self.sessions.values():
+            send_image(s, data)
+
+    async def on_stream(self, s, header, rest, rs):
+        return await receive_image(s, header, rest, rs, getattr(self.board, "set_image", None))
 
     def session_started(self, s):
         if s.has("clipboard"):
@@ -40,7 +50,7 @@ class ClipboardService(Service):
         if msg["t"] != "clip":
             return False
         text = clean(msg.get("text"))
-        if text is not None and s.sid in self.sessions:
+        if text is not None and s.sid in self.sessions and accept_text(s, msg):
             self.board.set_text(text)
         return True
 
@@ -49,4 +59,4 @@ class ClipboardService(Service):
         if text is None:
             return
         for s in list(self.sessions.values()):
-            s.post({"t": "clip", "text": text})
+            send_text(s, text)

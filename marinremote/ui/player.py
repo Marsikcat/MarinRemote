@@ -24,7 +24,13 @@ class Player(QWidget):
         self.process = None
         self.commands = None
 
+    def open_file(self, path):
+        self._start("local", Path(path).resolve().as_uri())
+
     def open(self, url):
+        self._start("open", url)
+
+    def _start(self, mode, url):
         self.stop()
         folder = BUNDLE / "watch" if FROZEN else BUNDLE / "build" / "watch"
         exe = folder / "MarinPlayer.exe"
@@ -35,7 +41,7 @@ class Player(QWidget):
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         self.process, self.commands = proc, queue.Queue(32)
-        self.command("open", url=url)
+        self.command(mode, url=url)
         for fn in (self._read, self._write):
             threading.Thread(target=fn, args=(proc, self.commands), daemon=True).start()
 

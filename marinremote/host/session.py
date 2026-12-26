@@ -7,6 +7,7 @@ import asyncio
 
 from .. import protocol as P
 from ..codes import fingerprint
+from ..connection import BandwidthController, Outbox, SessionTasks
 from ..net import LineReader, path_info, read_stream_header, remote_key, stop_stream
 
 HELLO_TIMEOUT = 10      # the hello must come this soon after connecting
@@ -14,9 +15,9 @@ IDLE_TIMEOUT = 20       # nothing at all from the viewer (it pings every 5 s): i
 PING_EVERY = 5
 
 # what a one-way stream from the viewer needs
-STREAM_NEEDS = {"input": "control", "file": "files"}
+STREAM_NEEDS = {"input": "control", "file": "files", "clip.png": "clipboard"}
 # what a datagram (by its first byte) needs
-DGRAM_NEEDS = {P.DG_MOUSE: "control", P.DG_VIDEO_ACK: "view"}
+DGRAM_NEEDS = {5: P.WATCH, P.DG_MOUSE: "control", P.DG_VIDEO_ACK: "view"}
 
 
 class HostSession:
@@ -33,15 +34,18 @@ class HostSession:
         self.end_reason = None       # set when this side ends it: kicked | killed | replaced | idle…
         self.violations = {}         # what it tried without the right -> count
         self.send = None
-        self.queue = asyncio.Queue()
-        self.tasks = []
+        self.queue = Outbox(lambda: self.close(P.CLOSE_IDLE, 'backlog'))
+        self.tasks = SessionTasks(core.net)
+        self.flow = BandwidthController()
+        self.room = None
+        self.caps = []
         self._pre_auth_logged = False
         self.reader = None           # the control stream's lines, from the hello on
 
     def info(self):
         return {"sid": self.sid, "key": self.key, "fp": self.fp, "name": self.name,
                 "rights": list(self.rights), "granted": list(self.granted), "started": self.started,
-                "how": self.how,
+                "how": self.how, "room": self.room, "caps": list(self.caps),
                 **path_info(self.conn)}
 
     def has(self, right):
@@ -49,6 +53,16 @@ class HostSession:
 
     # ── the connection's life ───────────────────────────────────────
     async def run(self):
+        reason = None
+        try:
+            reason = await self._run()
+        finally:
+            try:
+                self.core.session_closed(self, reason or "closed")
+            finally:
+                await self.tasks.finish()
+
+    async def _run(self):
         try:
             bi = await asyncio.wait_for(self.conn.accept_bi(), HELLO_TIMEOUT)
             self.send = bi.send()
@@ -62,15 +76,14 @@ class HostSession:
         except Exception:
             self.close(P.CLOSE_PROTOCOL, "protocol")
             return
-        self.tasks = [self.core.net.spawn(c) for c in (
-            self._read_lines(reader), self._write_lines(), self._read_datagrams(), self._accept_streams())]
+        for c in (self._read_lines(reader), self._write_lines(), self._read_datagrams(),
+                  self._accept_streams(), self.flow.monitor(self.conn)):
+            self.tasks.start(c)
         try:
             text = await self.conn.closed()
         except Exception as e:
             text = str(e)
-        for t in self.tasks:
-            t.cancel()
-        self.core.session_closed(self, text)
+        return text
 
     async def _read_hello(self, reader):
         """Up to the hello: anything before it is ignored (and noted in the journal)."""
@@ -206,7 +219,7 @@ class HostSession:
                 rs = await self.conn.accept_uni()
             except Exception:
                 break
-            self.core.net.spawn(self._stream(rs))
+            self.tasks.start(self._stream(rs))
 
     async def _stream(self, rs):
         try:

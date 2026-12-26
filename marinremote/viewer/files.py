@@ -284,7 +284,7 @@ class FileClient:
                 t.done += n
                 t.speed.add(n)
             with open(t.local, "rb") as f:
-                await send_file(f, t.offset, t.size, stream, h, progress)
+                await send_file(f, t.offset, t.size, stream, h, progress, self.session.flow)
             t.state = "finishing"
             self.session.post({"t": "put.end", "x": t.x, "sha256": h.hexdigest()})
         except asyncio.CancelledError:

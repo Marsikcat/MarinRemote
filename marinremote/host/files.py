@@ -138,7 +138,7 @@ class FilesService(Service):
             def progress(n):
                 nonlocal sent
                 sent += n
-            await send_file(f, offset, size, stream, h, progress)
+            await send_file(f, offset, size, stream, h, progress, s.flow)
             s.post({"t": "xfer.done", "x": x, "sha256": h.hexdigest()})
             result = "ok"
             self.core.journal.write("file_get", s.key, name=s.name, path=vpath, size=size, sha256=h.hexdigest(),

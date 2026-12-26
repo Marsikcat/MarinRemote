@@ -199,7 +199,7 @@ class Worker:
         if fmt != "d3d11" and target and h > target:
             w, h = w * target / h, target
         self.size = (_even(w), _even(h))
-        ctx = av.CodecContext.create("h264_nvenc" if nvenc else "libx264", "w")
+        ctx = av.CodecContext.create(self.codec, "w")
         ctx.width, ctx.height = self.size
         ctx.time_base = Fraction(1, self.fps)
         ctx.framerate = Fraction(self.fps, 1)
@@ -212,6 +212,11 @@ class Worker:
             ctx.bit_rate = kbps * 1000
             ctx.options = {"preset": "p2", "tune": "ull", "rc": "vbr", "zerolatency": "1", "delay": "0",
                            "no-scenecut": "1", "rc-lookahead": "0", **common}
+        elif self.codec.endswith(("_qsv", "_amf")):
+            ctx.pix_fmt, ctx.bit_rate = "nv12", kbps * 1000
+            ctx.options = ({"async_depth": "1", "preset": "veryfast", "look_ahead": "0", **common}
+                           if self.codec.endswith("_qsv") else
+                           {"usage": "ultralowlatency", "quality": "speed", **common})
         else:
             ctx.pix_fmt = "yuv420p"
             ctx.options = {"preset": "superfast" if self.fps >= 50 else "veryfast", "tune": "zerolatency",
@@ -235,7 +240,14 @@ class Worker:
     def run(self):
         import av
         from av.video.frame import PictureType
+        from ..media import choose_encoder
+        if self.cfg["encoder"] == "auto":
+            self.codec = choose_encoder(self.cfg.get("codecs", ["h264"]))
+            self.cfg["encoder"] = self.codec.split("_")[-1] if "_" in self.codec else "x264"
+        else:
+            self.codec = "h264_nvenc" if self.cfg["encoder"] == "nvenc" else "libx264"
         if self.cfg["encoder"] == "nvenc" and not self.nvenc_free():
+            self.codec = "libx264"
             self.cfg["encoder"] = "x264"           # the video card is busy: the processor encodes
             _say("INFO NVENC занят — кодирует процессор")
         sock = socket.create_connection(("127.0.0.1", self.cfg["port"]), timeout=10)
@@ -246,6 +258,8 @@ class Worker:
         frames = vin.decode(video=0)
         first = next(frames)
         ctx = self._codec(first)
+        if first.format.name != "d3d11":   # PyAV attaches GPU frames on the first encode
+            ctx.open()
         reformat = None
         source_size = (first.width, first.height)
         if first.format.name not in ("d3d11", ctx.pix_fmt) or (first.width, first.height) != self.size:
@@ -259,6 +273,7 @@ class Worker:
         captured = {}
         repeats = Repeats()
         encoded = skipped = 0
+        still = moving = 0
         stat_at = time.monotonic() + STAT_EVERY
         while not self.stopping.is_set():
             if i:
@@ -275,7 +290,15 @@ class Worker:
             if time.monotonic() >= stat_at:
                 _say(f"STAT encoded={encoded} repeats={skipped}")
                 stat_at = time.monotonic() + STAT_EVERY
-            if repeats(frame) and not self.key_wanted.is_set():
+            repeat = repeats(frame)
+            if repeat:
+                still += 1
+            else:
+                moving = moving + 1 if still < 3 else 1
+                still = 0
+            # One full image after a burst of motion, then zero traffic until another change.
+            refine = self.cfg.get("adaptive") and still == self.fps // 2 and moving > self.fps // 3
+            if repeat and not refine and not self.key_wanted.is_set():
                 skipped += 1                          # the screen hasn't changed: nothing to send
                 i += 1
                 continue
@@ -286,7 +309,7 @@ class Worker:
                                           format=ctx.pix_fmt, interpolation="BICUBIC", threads=2)
             frame.pts = i
             frame.time_base = ctx.time_base
-            if i == 0 or self.key_wanted.is_set():
+            if i == 0 or refine or self.key_wanted.is_set():
                 self.key_wanted.clear()
                 frame.pict_type = PictureType.I
             else:

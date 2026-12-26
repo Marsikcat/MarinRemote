@@ -29,18 +29,27 @@ from collections import deque
 
 from .. import protocol as P
 from .. import winapi
+from ..media import choices, wire_codec
 from ..net import path_info
 from . import cursor
-from .capture import AUTO_STEPS, QUALITY, Encoder, has_nvenc
+from .capture import AUTO_STEPS, QUALITY, Encoder
 from .core import Service
 
 LAG_MIN = 0.15
 RESETS_TO_STEP_DOWN = 3
 RESET_WINDOW = 15
 RESTART_DELAYS = (0.5, 1, 2, 4, 5)
-RELAY_CEILING = 2           # the best AUTO_STEPS rung through a relay
+RELAY_CEILING = 3           # the best AUTO_STEPS rung through a relay
 UP_WAIT_MAX = 300
 PROBE_WINDOW = 30           # a step down this soon after a step up: that step up failed
+
+
+def auto_params(step, motion):
+    params = dict(AUTO_STEPS[step])
+    # At the same bandwidth keep text native, trade pixels for fps in sustained motion.
+    if step == 2 and motion:
+        params.update(fps=60, h=1080)
+    return params
 
 
 def auto_step(step, ceiling, quiet_for, wait):
@@ -94,6 +103,8 @@ class Segment:
                 self.sent.append((self.index, time.monotonic(), frame.key))
                 self.index += 1
                 self.watch.bytes_out += len(frame.data)
+                if hasattr(self.watch.s, 'flow'):
+                    self.watch.s.flow.video_bytes += len(frame.data)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -117,8 +128,13 @@ class Watch:
         self.svc, self.s, self.net = svc, s, svc.net
         self.monitor = None
         self.quality = "auto"
+        self.codec = "h264"
+        self.preferences = dict(getattr(s, "start_options", {}))
         self.step = None             # the AUTO_STEPS rung while quality is "auto"
         self.step_changed = time.monotonic()
+        self.motion = False
+        self.activity = deque(maxlen=6)
+        self.last_frames = self.frame_count = self.decode_slow = 0
         self.stepped_up = 0.0
         self.up_wait = svc.UP_AFTER  # quiet seconds before the next step up
         self.params = None
@@ -146,6 +162,7 @@ class Watch:
     def push(self, frame):
         if self.paused:
             return
+        self.frame_count += 1
         if self.waiting_key:
             if not frame.key:
                 if time.monotonic() - self.waiting_since > 0.3:
@@ -168,7 +185,7 @@ class Watch:
         self.seg_no += 1
         self.acked = -1
         header = P.stream_header("video", self.s.sid, seg=self.seg_no, mon=self.monitor["id"],
-                                 w=self.size[0], h=self.size[1], codec="h264")
+                                 w=self.size[0], h=self.size[1], codec=self.codec)
         self.seg = Segment(self, self.seg_no, header)
 
     def restart(self):
@@ -304,6 +321,11 @@ class VideoService(Service):
         self.watches[s.sid] = w
         self._refresh_monitors()
         w.monitor = next((m for m in self.monitors if m["primary"]), self.monitors[0] if self.monitors else None)
+        requested = w.preferences.get("monitor")
+        w.monitor = next((m for m in self.monitors if m["id"] == requested), w.monitor)
+        quality = w.preferences.get("quality")
+        if isinstance(quality, str) and quality in QUALITY:
+            w.quality = quality
         if w.monitor is None:
             s.post({"t": "video.state", "state": "unavailable", "reason": "no_monitor"})
             return
@@ -345,11 +367,25 @@ class VideoService(Service):
                 self._send_monitors(w)
                 self._attach(w)
         elif t == "video.quality":
-            if msg.get("preset") in QUALITY:
+            if isinstance(msg.get("preset"), str) and msg["preset"] in QUALITY:
                 w.quality = msg["preset"]
                 w.step = None
                 w.step_changed, w.up_wait = time.monotonic(), self.UP_AFTER
                 self._attach(w)
+        elif t == "video.codec" and msg.get("codec") in ("auto", "h264", "hevc", "av1"):
+            w.preferences["codec"] = msg["codec"]
+            self._attach(w)
+        elif t == "video.report" and "metrics" in s.caps and w.quality == "auto":
+            decode = msg.get("decode_ms")
+            if type(decode) in (float, int) and 0 <= decode <= 1000 and w.params:
+                w.decode_slow = w.decode_slow + 1 if decode > 1000 / w.params["fps"] else 0
+                if w.decode_slow >= 3:
+                    w.decode_slow = 0
+                    if w.codec != "h264" and w.preferences.get("codec", "auto") == "auto":
+                        w.preferences["codec"] = "h264"
+                        self._attach(w)
+                    else:
+                        w.congested("decode")
         elif t == "video.key":
             self.ask_key(w)
         elif t == "video.pause":
@@ -370,13 +406,16 @@ class VideoService(Service):
         if w.quality != "auto":
             return dict(QUALITY[w.quality])
         if w.step is None:
-            w.step = 2 if path_info(w.s.conn)["via_relay"] else 0
-        return dict(AUTO_STEPS[w.step])
+            w.step = RELAY_CEILING if path_info(w.s.conn)["via_relay"] else 0
+        return auto_params(w.step, w.motion)
 
     def _attach(self, w):
         params = self._params(w)
         m = w.monitor
-        key = (m["dev"], params["fps"], params["kbps"], params.get("h"))
+        params["codecs"] = choices(w.preferences, w.s.caps)
+        params["adaptive"] = w.quality == "auto"
+        key = (m["dev"], params["fps"], params["kbps"], params.get("h"),
+               tuple(params["codecs"]), params["adaptive"])
         if key == w.enc_key:
             return
         self._detach(w)
@@ -385,8 +424,6 @@ class VideoService(Service):
         entry = self.entries.get(key)
         if entry is None:
             enc = self.encoder_pref
-            if enc == "auto":
-                enc = "nvenc" if has_nvenc() else "x264"
             entry = self.entries[key] = _Entry(key, m, params, enc)
             self._start(entry)
         entry.watches.add(w)
@@ -425,16 +462,17 @@ class VideoService(Service):
         entry.restart_handle = None
         key = entry.key
         enc = Encoder(self._source(entry), entry.params, entry.encoder,
-                      lambda f: self.net.call(self._deliver, key, f),
+                      lambda f: self.net.call(self._deliver, key, enc, f),
                       lambda st, info: self.net.call(self._encoder_state, key, enc, st, info))
         entry.enc = enc
         entry.info = None
         enc.start()
 
-    def _deliver(self, key, frame):
+    def _deliver(self, key, enc, frame):
         entry = self.entries.get(key)
-        if entry is None:
+        if entry is None or entry.enc is not enc or entry.info is None:
             return
+        entry.failures = 0
         for w in list(entry.watches):
             w.push(frame)
 
@@ -444,7 +482,6 @@ class VideoService(Service):
             return
         if state == "ok":
             entry.info = info
-            entry.failures = 0
             for w in entry.watches:
                 w.size = (info["w"], info["h"])
                 w.restart()
@@ -467,7 +504,9 @@ class VideoService(Service):
         else:
             entry.failures += 1
             delay = RESTART_DELAYS[min(entry.failures - 1, len(RESTART_DELAYS) - 1)]
-            if entry.encoder == "nvenc" and entry.failures >= 2:
+            if entry.encoder == "auto" and len(entry.params["codecs"]) > 1:
+                entry.params["codecs"].pop(0)
+            elif entry.encoder in ("nvenc", "auto") and entry.failures >= 2:
                 entry.encoder = "x264"             # NVENC keeps failing: the processor encodes
             reason = "secure_desktop" if any(k in error for k in ("80070005", "E_ACCESSDENIED", "Access", "8007")) \
                 else "error"
@@ -482,6 +521,7 @@ class VideoService(Service):
             entry.enc.request_key()
 
     def on_congestion(self, w, reason):
+        w.s.flow.congestion()
         if w.quality == "auto" and len(w.resets) >= RESETS_TO_STEP_DOWN and w.step < len(AUTO_STEPS) - 1:
             now = time.monotonic()
             if now - w.stepped_up < PROBE_WINDOW:      # the last step up didn't hold: wait longer next time
@@ -499,9 +539,23 @@ class VideoService(Service):
             for w in list(self.watches.values()):
                 if w.quality != "auto" or w.step is None or w.paused:
                     continue
+                w.activity.append(w.frame_count - w.last_frames)
+                w.last_frames = w.frame_count
+                if len(w.activity) == w.activity.maxlen:
+                    before = w.motion
+                    if min(w.activity) >= 20:
+                        w.motion = True
+                    elif max(w.activity) < 10:
+                        w.motion = False
+                    if before != w.motion and w.step == 2:
+                        self._attach(w)
                 if w.stepped_up and now - w.stepped_up > 2 * PROBE_WINDOW:
                     w.up_wait = self.UP_AFTER                  # that step held: back to the short wait
                 ceiling = RELAY_CEILING if path_info(w.s.conn)["via_relay"] else 0
+                if w.step < ceiling:
+                    w.step, w.step_changed = ceiling, now
+                    self._attach(w)
+                    continue
                 quiet = now - max(w.step_changed, w.last_reset)
                 step = auto_step(w.step, ceiling, quiet, w.up_wait)
                 if step != w.step:
@@ -511,10 +565,11 @@ class VideoService(Service):
 
     def _post_state(self, w, entry):
         info = entry.info
+        w.codec = wire_codec(info.get("codec", "h264"))
         w.size = (info["w"], info["h"])
         w.s.post({"t": "video.state", "state": "ok", "mon": w.monitor["id"], "w": info["w"], "h": info["h"],
                   "fps": entry.params["fps"], "kbps": entry.params["kbps"], "encoder": info["encoder"],
-                  "capture": info["capture"], "quality": w.quality, "step": w.step})
+                  "codec": w.codec, "capture": info["capture"], "quality": w.quality, "step": w.step})
 
     # ── monitors ────────────────────────────────────────────────────
     def _refresh_monitors(self):

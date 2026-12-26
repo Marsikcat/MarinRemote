@@ -14,6 +14,7 @@ import time
 from collections import namedtuple
 from fractions import Fraction
 
+from ..media import backend_name
 from ..config import FROZEN, ROOT
 from ..protocol import FRAME, FRAME_KEY, MAX_FRAME
 from ..winapi import tie_to_us
@@ -27,11 +28,12 @@ QUALITY = {
     "sharp": {"label": "Чётко · 30 к/с", "fps": 30, "kbps": 15000, "h": None},
     "low": {"label": "Экономно · 720p", "fps": 30, "kbps": 4000, "h": 720},
 }
-# "auto" starts at step 0 on a direct path, at step 2 through a relay, and steps down while
+# "auto" starts at step 0 on a direct path, at step 3 through a relay, and steps down while
 # the viewer keeps falling behind
 AUTO_STEPS = [
     {"fps": 60, "kbps": 20000, "h": None},
-    {"fps": 30, "kbps": 10000, "h": None},
+    {"fps": 60, "kbps": 12000, "h": None},
+    {"fps": 30, "kbps": 9000, "h": None},
     {"fps": 30, "kbps": 6000, "h": 1080},
     {"fps": 30, "kbps": 3000, "h": 720},
 ]
@@ -94,7 +96,8 @@ class Encoder:
         listener.listen(1)
         listener.settimeout(20)
         cfg = {"source": self.source, "fps": self.params["fps"], "kbps": self.params["kbps"],
-               "height": self.params.get("h"), "encoder": self.encoder, "gop": 10,
+               "height": self.params.get("h"), "codecs": self.params.get("codecs", ["h264"]),
+               "adaptive": self.params.get("adaptive", False), "encoder": self.encoder, "gop": 10,
                "port": listener.getsockname()[1]}
         try:
             self.proc = subprocess.Popen(worker_command(cfg), stdin=subprocess.DEVNULL,
@@ -156,7 +159,7 @@ class Encoder:
                 w_h, codec, capture = (line[3:].split() + ["", "", ""])[:3]
                 w, h = (int(x) for x in w_h.split("x"))
                 self.info = {"w": w, "h": h, "codec": codec, "capture": capture,
-                             "encoder": "NVENC" if "nvenc" in codec else "x264 (процессор)"}
+                             "encoder": backend_name(codec)}
                 self.on_state("ok", dict(self.info))
             elif line.startswith("STAT "):
                 self.stats = {k: int(v) for k, _, v in (part.partition("=") for part in line[5:].split())

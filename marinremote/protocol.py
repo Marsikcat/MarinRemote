@@ -21,16 +21,24 @@ STREAM_MAGIC = b"MRS1"
 MAX_HEADER = 4096
 
 # A chat is a separate, attended session. It is never offered by pairing or desktop defaults.
-RIGHTS = ("view", "control", "files", "clipboard")
+RIGHTS = ("view", "control", "files", "clipboard", "audio")
+CAPS = ("hevc", "av1", "audio.opus", "clip.png", "watch.group", "watch.voice", "watch.file",
+        "monitor.start", "metrics")
+
+
+def capabilities(value):
+    return [c for c in CAPS if c in value] if isinstance(value, list) and len(value) <= 64 else []
 WATCH = "watch"
 RIGHT_NAMES = {
     "view": "Просмотр экрана",
     "control": "Управление мышью и клавиатурой",
     "files": "Передача файлов",
     "clipboard": "Общий буфер обмена",
+    "audio": "Звук компьютера",
     WATCH: "Чат и совместный просмотр",
 }
 RIGHT_SHORT = {"view": "просмотр", "control": "управление", "files": "файлы", "clipboard": "буфер"}
+RIGHT_SHORT["audio"] = "звук"
 RIGHT_SHORT[WATCH] = "чат и кино"
 
 # what each message from the viewer needs; anything else (except the free ones) is unknown
@@ -41,7 +49,8 @@ NEEDS = {
     "fs.roots": "files", "fs.list": "files", "fs.mkdir": "files", "fs.rename": "files",
     "fs.delete": "files", "get": "files", "put": "files", "put.end": "files", "xfer.cancel": "files",
     "power": "control",
-    "watch": WATCH,
+    "watch": WATCH, "audio.listen": "audio", "video.codec": "view", "video.report": "view",
+    "clip.png": "clipboard",
 }
 FREE = {"ping", "bye"}
 
@@ -56,6 +65,7 @@ CLOSE_IDLE = 6          # nothing heard for too long
 
 # why a login failed, as the viewer explains it (retry_after fills {wait})
 AUTH_REASONS = {
+    "room": "Комната закрыта или все места заняты.",
     "denied": "На удалённом ПК отказали в подключении.",
     "timeout": "На удалённом ПК никто не ответил за 30 секунд.",
     "bad_password": "Неверный пароль.",
@@ -122,6 +132,8 @@ def check_hello(msg):
         "pair": _check_pair(msg.get("pair")),
         "name": clean_text(msg.get("name"), 64) or "Без имени",
         "want": want,
+        "caps": capabilities(msg.get("caps")),
+        "start": msg.get("start") if isinstance(msg.get("start"), dict) else {},
         "password": password if isinstance(password, str) and 0 < len(password) <= 256 else None,
         "resume": resume if isinstance(resume, str) and 0 < len(resume) <= 128 else None,
         "remember": msg.get("remember") is True,
@@ -140,7 +152,7 @@ def _check_pair(pair):
 
 def make_hello(name, want, version, password=None, resume=None, remember=False, pair=None):
     msg = {"t": "hello", "app": APP, "proto": PROTO, "ver": version, "name": name,
-           "want": clean_rights(want)}
+           "want": clean_rights(want), "caps": list(CAPS)}
     if pair:
         msg["pair"] = pair
     if password:

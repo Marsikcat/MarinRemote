@@ -28,8 +28,14 @@ jobs:
             choco install innosetup -y --no-progress
           }
       - name: Build
-        run: python tools/build.py
+        run: |
+          python tools/build.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/build_mobile.py
       - uses: actions/upload-artifact@v4
         with:
           name: MarinRemote-Setup
-          path: dist/MarinRemote-Setup-*.exe
+          path: |
+            dist/MarinRemote-Setup-*.exe
+            dist/MarinRemote-Android-*.pyz
+            mobile/README.md

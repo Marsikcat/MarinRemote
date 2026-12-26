@@ -11,6 +11,7 @@ import time
 
 from .. import protocol as P
 from ..config import VERSION
+from ..connection import BandwidthController, Outbox, SessionTasks, retry_delay
 from ..net import LineReader, path_info, read_stream_header, stop_stream
 
 PING_EVERY = 5
@@ -71,6 +72,10 @@ class ViewerSession:
         # parts of the session (the picture…): on_stream(header, rest, rs) -> bool (async),
         # on_datagram(data) -> bool, connected(session) — all on the network thread
         self.handlers = []
+        self.caps = []
+        self.start_options = {"room": target["room"]} if target.get("room") and self.want == [P.WATCH] else {}
+        self.flow = BandwidthController()
+        self.reconnects = 0
 
     # ── thread-safe ─────────────────────────────────────────────────
     def start(self):
@@ -125,13 +130,17 @@ class ViewerSession:
     async def _run(self):
         lost_at, attempt = None, 0
         while True:
+            if lost_at is not None and not self._retry(lost_at):
+                return self._set("closed", reason="lost")
             self._set("reconnecting" if lost_at else "connecting")
+            timeout = 20 if lost_at is None else min(5, max(.1, lost_at + RECONNECT_FOR - time.monotonic()))
             try:
                 conn = await self.node.connect(self.target["id"], self.target.get("relay"),
-                                               self.target.get("addrs") or [], timeout=20)
+                                               self.target.get("addrs") or [], timeout=timeout)
             except Exception as e:
                 if self._retry(lost_at):
-                    await asyncio.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                    await retry_delay(self.node, min(BACKOFF[min(attempt, len(BACKOFF) - 1)],
+                                               max(0, RECONNECT_FOR - time.monotonic() + lost_at)))
                     attempt += 1
                     continue
                 return self._set("closed", reason="lost" if lost_at else "unreachable", error=str(e))
@@ -148,7 +157,8 @@ class ViewerSession:
                 if result[1] or lost_at is None:      # it was up this time: a fresh minute
                     lost_at, attempt = time.monotonic(), 0
                 if self._retry(lost_at):
-                    await asyncio.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                    await retry_delay(self.node, min(BACKOFF[min(attempt, len(BACKOFF) - 1)],
+                                               max(0, RECONNECT_FOR - time.monotonic() + lost_at)))
                     attempt += 1
                     continue
             return self._set("closed", reason=result[1] if result[0] == "ended" else "lost")
@@ -164,6 +174,7 @@ class ViewerSession:
             hello = P.make_hello(self.my_name, self.want, VERSION, resume=self.token,
                                  password=None if self.token else self.password,
                                  remember=self.remember)
+            hello['start'] = self.start_options
             await send.write_all(P.line(hello))
             loop = asyncio.get_running_loop()
             deadline = loop.time() + AUTH_TIMEOUT
@@ -185,24 +196,36 @@ class ViewerSession:
             self.token = None
             self._close_conn(conn, P.CLOSE_NORMAL, "refused")
             return "refused", str(msg.get("reason", "denied")), msg.get("retry_after")
+        if self.start_options.get("room") and msg.get("room") != self.start_options["room"]:
+            self._close_conn(conn, P.CLOSE_NORMAL, "room")
+            return "refused", "room", 0
         self.password = None                 # used once; reconnecting goes by the token
         self.sid = msg.get("sid")
-        self.rights = P.clean_rights(msg.get("rights"))
+        self.caps = P.capabilities(msg.get('caps'))
+        self.rights = [r for r in P.clean_rights(msg.get('rights')) if r in self.want]
         self.token = msg.get("resume")
         self.remembered = msg.get("remembered")
         self.host = msg.get("host") if isinstance(msg.get("host"), dict) else {}
+        if self.connected_at is not None:
+            self.reconnects += 1
         self.connected_at = time.monotonic()
-        self.queue = asyncio.Queue()
+        self.flow = BandwidthController()
+        self.tasks = SessionTasks(self.net)
+        self.queue = Outbox(lambda: self._close_conn(conn, P.CLOSE_IDLE, 'backlog'))
         self._set("connected")
-        for h in self.handlers:
-            h.connected(self)
-        tasks = [self.net.spawn(c) for c in (self._read(reader, conn), self._write(send),
-                                             self._accept_streams(conn), self._read_datagrams(conn))]
-        result = await self._ended(conn, True)
-        for t in tasks:
-            t.cancel()
-        self.queue = None
-        return result
+        try:
+            for h in self.handlers:
+                h.connected(self)
+            for c in (self._read(reader, conn), self._write(send), self._accept_streams(conn),
+                      self._read_datagrams(conn), self.flow.monitor(conn)):
+                self.tasks.start(c)
+            return await self._ended(conn, True)
+        finally:
+            self.queue = None
+            for h in self.handlers:
+                if hasattr(h, "disconnected"):
+                    h.disconnected(self)
+            await self.tasks.finish()
 
     async def _ended(self, conn, was_up):
         try:
@@ -229,7 +252,7 @@ class ViewerSession:
             if msg is None or msg["t"] == "ping":
                 continue
             if msg["t"] == "rights":
-                self.rights = P.clean_rights(msg.get("rights"))
+                self.rights = [r for r in P.clean_rights(msg.get('rights')) if r in self.want]
                 self.events.state_changed(self)
             if not any(getattr(h, "on_message", None) and h.on_message(msg) for h in self.handlers):
                 self.events.message(self, msg)
@@ -240,7 +263,7 @@ class ViewerSession:
                 rs = await conn.accept_uni()
             except Exception:
                 return
-            self.net.spawn(self._stream(rs))
+            self.tasks.start(self._stream(rs))
 
     async def _stream(self, rs):
         try:

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeade
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..updater import parse_version
+from ..viewer.sync import Sync
 from ..viewer.files import human_speed, join
 from . import icons
 from .theme import style_window
@@ -149,6 +150,9 @@ class FileManager(QWidget):
         mv.addStretch(1)
         mv.addWidget(button("Отправить →", None, self.send_selected, tip="Выбранное здесь — в папку справа"))
         mv.addWidget(button("← Скачать", None, self.fetch_selected, tip="Выбранное там — в папку слева"))
+        self.sync = None
+        self.sync_btn = button("Синхронизация →", "small", self.toggle_sync)
+        mv.addWidget(self.sync_btn)
         mv.addStretch(1)
         split.addWidget(mid)
 
@@ -213,9 +217,30 @@ class FileManager(QWidget):
         fut = self.files.request(msg)
         fut.add_done_callback(lambda f: self.replies.got.emit(callback, f.result()))
 
+    def toggle_sync(self):
+        if self.sync:
+            self.sync.stop()
+            self.sync = None
+            self.sync_btn.setText("Синхронизация →")
+            return
+        if not self.local_dir or not self.remote_dir:
+            QMessageBox.information(self, "Синхронизация", "Откройте обе папки.")
+            return
+        question = (f"Из папки {self.local_dir}\nв папку {self.remote_dir} на другом ПК.\n\n"
+                    "Скопировать все файлы и автоматически отправлять изменения, пока открыто окно? "
+                    "Совпадающие имена будут перезаписаны. Удаления не передаются.")
+        if QMessageBox.question(self, "Синхронизация папок", question,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.sync = Sync(self.files, self.local_dir, self.remote_dir)
+        self.sync_btn.setText("Остановить")
+        self.sync_btn.setToolTip(question)
+
     def set_client(self, files):
         """The session started again: a new client, the same window. Its folders come with
         reload(), once it is connected — asked before that, nothing would answer."""
+        if self.sync:
+            self.toggle_sync()
         self.files = files
         self._rows = {}
         self.table.setRowCount(0)
@@ -385,6 +410,12 @@ class FileManager(QWidget):
 
     # ── transfers ───────────────────────────────────────────────────
     def refresh_transfers(self):
+        if self.sync:
+            self.sync_btn.setToolTip(f"{self.sync.local} → {self.sync.remote}\n{self.sync.status}")
+            if self.sync.stopped:
+                status = self.sync.status
+                self.toggle_sync()
+                self.sync_btn.setToolTip(status)
         items = self.files.snapshot()
         refresh_local = False
         for t in items:
@@ -439,6 +470,8 @@ class FileManager(QWidget):
             self.files.cancel(x)
 
     def closeEvent(self, e):
+        if self.sync:
+            self.toggle_sync()
         self.timer.stop()
         super().closeEvent(e)
 

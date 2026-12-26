@@ -1,6 +1,7 @@
 PySide6-Essentials>=6.7
-iroh>=1.1
-av>=12
+iroh==1.2.0
+av==19.0.2
+PyAudioWPatch==0.2.12.9; sys_platform == 'win32'
 numpy>=1.26
 pynacl>=1.5
 pywin32>=311; sys_platform == 'win32'

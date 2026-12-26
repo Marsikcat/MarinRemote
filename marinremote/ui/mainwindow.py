@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QMessageBox, QPushButton, QScrollArea, QStackedWidget,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
-from .. import auth, updater
+from .. import auth, updater, party
 from ..codes import fingerprint, make_code, make_link, parse_code, pretty, relay_label
 from ..config import DISCOVERY_PORT, INSTANCE, PEER_PORT, VERSION
 from ..host.fs import drive_roots
@@ -28,6 +28,7 @@ from .files_window import FilesWindow
 from .journalview import JournalView
 from .overlay import Indicators, control_button
 from .pair import PairDialog
+from .profile import edit_profile, wake
 from .session_window import SessionWindow
 from .theme import GREEN, YELLOW, mono_font, style_window
 from .watch_window import WatchWindow
@@ -108,6 +109,7 @@ class MainWindow(QMainWindow):
         self.viewers = {}                 # remote key -> SessionWindow
         self.file_windows = {}            # remote key -> FilesWindow («Только файлы»)
         self.chats = {}                   # outgoing, by peer key
+        self.parties = {}
         self.host_chats = {}              # incoming, by session id
         self._tray_told = False
         self._tray_click = None           # what a click on the tray's next message opens
@@ -201,6 +203,8 @@ class MainWindow(QMainWindow):
         self.net_dot = dot(YELLOW)
         self.net_label = label("", "muted")
         cl.addWidget(hbox(self.net_dot, self.net_label, None))
+        self.favorites = QVBoxLayout()
+        cl.addLayout(self.favorites)
         lay.addWidget(c)
 
         c, cl = card()
@@ -361,6 +365,8 @@ class MainWindow(QMainWindow):
         except ValueError as e:
             QMessageBox.warning(self, "Ссылка MarinRemote", f"По этой ссылке не подключиться: {e}.")
             return
+        if "?room=" in text:
+            return self._join_room(target, text)
         if target["id"] == self.node.id:
             QMessageBox.information(self, "Ссылка MarinRemote", "Это ссылка на этот же компьютер.")
             return
@@ -469,16 +475,19 @@ class MainWindow(QMainWindow):
         cl.addWidget(hbox(self.code_edit, button("Подключиться", None, lambda: self._connect_code()),
                           button("Чат и кино", "secondary", lambda: self._connect_code(chat=True), tip=CHAT_TIP),
                           button("Только файлы", "secondary", lambda: self._connect_code(files=True), tip=FILES_TIP)))
-        cl.addWidget(label("Чтобы смотреть вместе, откройте «Чат и кино» и отправьте ссылку на видео.",
-                           "hint", wrap=True))
+        cl.addWidget(hbox(button("Создать комнату", "small", self._create_room),
+                          label("До 7 человек · участники подключаются к организатору", "hint"), None))
         self.code_error = label("", "error", wrap=True)
         self.code_error.hide()
         cl.addWidget(self.code_error)
         cl.addWidget(label("ЧТО ЗАПРОСИТЬ", "caption"))
         self.want_boxes = {}
         boxes = QHBoxLayout()
+        titles = {"view": "Экран", "control": "Управление", "files": "Файлы",
+                  "clipboard": "Буфер обмена", "audio": "Звук ПК"}
         for r in RIGHTS:
-            cb = QCheckBox(RIGHT_NAMES[r])
+            cb = QCheckBox(titles[r])
+            cb.setToolTip(RIGHT_NAMES[r])
             cb.setChecked(r in self.s["want_rights"])
             cb.toggled.connect(self._want_changed)
             self.want_boxes[r] = cb
@@ -514,6 +523,8 @@ class MainWindow(QMainWindow):
         self.code_error.hide()
         try:
             target = parse_code(self.code_edit.text())
+            if "?room=" in self.code_edit.text():
+                return self._join_room(target, self.code_edit.text())
         except ValueError as e:
             self.code_error.setText(str(e).capitalize() + ".")
             self.code_error.show()
@@ -537,6 +548,13 @@ class MainWindow(QMainWindow):
         if files:
             return self.open_files(target, password)
         want = [r for r, cb in self.want_boxes.items() if cb.isChecked()]
+        profile = ((self.s["contacts"] or {}).get(target["id"]) or {}).get("profile", {})
+        if target.get("use_profile") and profile.get("rights"):
+            want = profile["rights"]
+        if 'audio' in want and 'view' not in want:
+            self.code_error.setText('Для звука ПК отметьте просмотр экрана.')
+            self.code_error.show()
+            return
         if not want:
             self.code_error.setText("Отметьте, что запросить: хотя бы просмотр экрана.")
             self.code_error.show()
@@ -580,6 +598,48 @@ class MainWindow(QMainWindow):
         self.file_windows.pop(key, None)
         self._refresh_contacts()
 
+    def _create_room(self):
+        service = next((s for s in self.core.services if isinstance(s, WatchService)), None)
+        if not service:
+            return
+        token = party.room_id()
+        service.create(token)
+        sid = "room:" + token
+        win = WatchWindow(self.s, self.node, {"name": "Моя комната", "id": self.node.id,
+                                               "room": token}, service=service, sid=sid)
+        win.finished.connect(lambda _: self.parties.pop(sid, None))
+        self.parties[sid] = win
+        win.show()
+
+    def _join_room(self, target, text):
+        try:
+            token = party.from_link(text)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Комната", str(exc))
+            return
+        if target["id"] == self.node.id:
+            win = self.parties.get("room:" + token)
+            if win:
+                win.showNormal()
+                win.raise_()
+            return
+        key = target["id"] + ":" + token
+        if key in self.chats and self.chats[key].live:
+            self.chats[key].showNormal()
+            self.chats[key].raise_()
+            return
+        if QMessageBox.question(self, "Комната MarinRemote",
+                f"Войти в комнату организатора {fingerprint(target['id'])}? "
+                "Участники видят ваше имя и сообщения. Микрофон изначально выключен.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        if key in self.chats:
+            self.chats[key].close()
+        win = WatchWindow(self.s, self.node, {**target, "room": token})
+        win.finished.connect(lambda _: self.chats.pop(key, None))
+        self.chats[key] = win
+        win.show()
+
     def open_chat(self, target):
         key = target["id"]
         win = next((w for w in self.host_chats.values() if w.key == key), None) or self.chats.get(key)
@@ -598,7 +658,7 @@ class MainWindow(QMainWindow):
         win.activateWindow()
 
     def _watch_sessions(self, sessions):
-        active = {s["sid"]: s for s in sessions if s["rights"] == [WATCH]}
+        active = {s["sid"]: s for s in sessions if s["rights"] == [WATCH] and not s.get("room")}
         for sid in set(self.host_chats) - active.keys():
             win = self.host_chats.pop(sid)
             win.live = False
@@ -609,7 +669,7 @@ class MainWindow(QMainWindow):
                 self.core.disconnect(sid)
                 continue
             peer = active[sid]
-            win = WatchWindow(self.s, self.node, {"name": peer["name"], "id": peer["key"]},
+            win = WatchWindow(self.s, self.node, {"name": peer["name"], "id": peer["key"], "caps": peer.get("caps", [])},
                               service=service, sid=sid)
             win.finished.connect(lambda k: self.host_chats.pop(k, None))
             self.host_chats[sid] = win
@@ -618,7 +678,9 @@ class MainWindow(QMainWindow):
             win.activateWindow()
 
     def _watch_message(self, sid, msg):
-        if sid in self.host_chats:
+        if sid in self.parties:
+            self.parties[sid].receive(msg)
+        elif sid in self.host_chats:
             rtt = next((s.get("rtt") for s in self.sessions if s["sid"] == sid), None)
             self.host_chats[sid].receive(msg, rtt)
 
@@ -626,13 +688,25 @@ class MainWindow(QMainWindow):
         lan = self.node.discovered()
         contacts = dict(self.s["contacts"] or {})
         clear_layout(self.contacts_box)
+        clear_layout(self.favorites)
+        stars = [(k, c) for k, c in contacts.items() if c.get("favorite")]
+        if stars:
+            self.favorites.addWidget(label("ИЗБРАННОЕ", "caption"))
+        for k, c in stars:
+            self.favorites.addWidget(hbox(label("★ " + escape((c.get("name") or "ПК")[:32])), None,
+                button("Чат и кино", "small", lambda _=False, t={**c, "id": k}: self.open_chat(t)),
+                button("Подключиться", "small", lambda _=False, key=k: self._connect_contact(key))))
         if not contacts:
             self.contacts_box.addWidget(label("Пока пусто. После подключения нажмите «Сохранить в контакты» — "
                                               "дальше подключение в один клик.", "muted", wrap=True))
-        for key, c in sorted(contacts.items(), key=lambda kv: kv[1].get("name", "").lower()):
+        for key, c in sorted(contacts.items(), key=lambda kv: (not kv[1].get("favorite"), kv[1].get("name", "").lower())):
             here = key in lan
-            text = label(f"<b>{c.get('name', 'ПК')}</b> · {fingerprint(key)}"
-                         + (" · в локальной сети" if here else ""))
+            active = any(s["key"] == key for s in self.sessions) or any(
+                k == key and w.session.state == "connected" for group in (self.viewers, self.chats, self.file_windows)
+                for k, w in group.items() if getattr(w, "session", None))
+            state = "подключён" if active else "в сети" if here else "статус неизвестен"
+            star = "★ " if c.get("favorite") else ""
+            text = label(f"{star}<b>{escape(c.get('name') or 'ПК')}</b> · {fingerprint(key)} · {state}", wrap=True)
             more = button("⋯", "small", tip="Ещё")
             more.clicked.connect(lambda _=False, k=key, b=more: self._contact_menu(k, b))
             files = button("Файлы", "small", lambda _=False, k=key: self._connect_contact(k, files=True),
@@ -640,7 +714,7 @@ class MainWindow(QMainWindow):
             go = button("Подключиться", "small", lambda _=False, k=key: self._connect_contact(k))
             chat = button("Чат и кино", "small", lambda _=False, k=key, v=c: self.open_chat(
                 {"id": k, "name": v.get("name"), "addrs": v.get("addrs", []), "relay": v.get("relay")}), tip=CHAT_TIP)
-            self.contacts_box.addWidget(row(dot(GREEN if here else "#80848e", 8), text, chat, files, go, more,
+            self.contacts_box.addWidget(row(dot(GREEN if here or active else "#80848e", 8), text, chat, files, go, more,
                                             stretch_at=1))
         clear_layout(self.lan_box)
         others = {k: v for k, v in lan.items() if k not in contacts}
@@ -663,7 +737,7 @@ class MainWindow(QMainWindow):
     def _connect_contact(self, key, files=False):
         c = (self.s["contacts"] or {}).get(key) or {}
         self.open_session({"id": key, "relay": c.get("relay"), "addrs": c.get("addrs") or [],
-                           "name": c.get("name")}, self.password_edit.text(), files=files)
+                           "name": c.get("name"), "use_profile": True}, self.password_edit.text(), files=files)
         self.password_edit.clear()
 
     def _pair(self, key, name):
@@ -677,6 +751,10 @@ class MainWindow(QMainWindow):
 
     def _contact_menu(self, key, anchor):
         menu = QMenu(self)
+        contact = self.s["contacts"][key]
+        favorite = menu.addAction("Убрать из избранного" if contact.get("favorite") else "В избранное")
+        profile = menu.addAction("Профиль подключения…")
+        magic = menu.addAction("Разбудить ПК · Wake-on-LAN")
         rename = menu.addAction("Переименовать")
         code = menu.addAction("Скопировать код")
         link = menu.addAction("Скопировать ссылку")
@@ -688,7 +766,23 @@ class MainWindow(QMainWindow):
         remove = menu.addAction("Удалить из контактов")
         act = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
         c = dict((self.s["contacts"] or {}).get(key) or {})
-        if act is rename:
+        if act is favorite:
+            c["favorite"] = not c.get("favorite")
+            self.s.put("contacts", key, c)
+        elif act is profile:
+            if edit_profile(self, c):
+                self.s.put("contacts", key, c)
+        elif act is magic:
+            if not c.get("profile", {}).get("mac"):
+                if not edit_profile(self, c):
+                    return
+                self.s.put("contacts", key, c)
+            try:
+                wake(c.get("profile", {}).get("mac", ""))
+                QMessageBox.information(self, "Wake-on-LAN", "Пакет пробуждения отправлен в локальную сеть.")
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(self, "Wake-on-LAN", str(exc))
+        elif act is rename:
             name, ok = QInputDialog.getText(self, "Переименовать", "Имя контакта:", text=c.get("name", ""))
             if ok and name.strip():
                 c["name"] = name.strip()[:64]
@@ -1097,7 +1191,7 @@ class MainWindow(QMainWindow):
 
     def shutdown(self):
         for win in (list(self.viewers.values()) + list(self.file_windows.values()) +
-                    list(self.chats.values()) + list(self.host_chats.values())):
+                    list(self.chats.values()) + list(self.host_chats.values()) + list(self.parties.values())):
             win.close()
         self.indicators.close()
         self.tray.hide()
@@ -1155,7 +1249,7 @@ class AddDeviceDialog(QDialog):
         self.boxes = {}
         for r in RIGHTS:
             cb = QCheckBox(RIGHT_NAMES[r])
-            cb.setChecked(True)
+            cb.setChecked(r != 'audio')
             self.boxes[r] = cb
             lay.addWidget(cb)
         self.err = label("", "error", wrap=True)

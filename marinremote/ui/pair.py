@@ -57,7 +57,7 @@ class PairDialog(QDialog):
         self.boxes = {}
         for r in RIGHTS:
             cb = QCheckBox(RIGHT_NAMES[r])
-            cb.setChecked(True)
+            cb.setChecked(r != 'audio')
             self.boxes[r] = cb
             lay.addWidget(cb)
         self.boxes["view"].toggled.connect(lambda on: on or self.boxes["control"].setChecked(False))

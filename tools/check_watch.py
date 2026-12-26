@@ -13,6 +13,17 @@ PAGE = "https://interactive-examples.mdn.mozilla.net/pages/tabbed/video.html"
 DIRECT = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"
 
 
+def test_movie(path):
+    import av
+    with av.open("testsrc2=size=480x270:rate=24:duration=12", format="lavfi") as src, av.open(str(path), "w") as out:
+        stream = out.add_stream("libx264", rate=24)
+        stream.width, stream.height, stream.pix_fmt = 480, 270, "yuv420p"
+        stream.options = {"preset": "ultrafast"}
+        for frame in src.decode(video=0):
+            out.mux(stream.encode(frame))
+        out.mux(stream.encode())
+
+
 def check(folder, url, packaged):
     os.environ["MARINREMOTE_DATA"] = str(folder)
     os.environ["QT_QPA_PLATFORM"] = "windows"
@@ -72,11 +83,22 @@ def check(folder, url, packaged):
         sid = next(iter(core.sessions))
         h = show(a, host, {"id": guest.id}, service=service, sid=sid)
         bridge.watch.connect(lambda key, msg: h.receive(msg) if key == sid else None)
-        g.edit.setText(url)
-        g.watch_now.click()
-        wait("message and invitation", lambda: h.invite.isVisible() and h.messages.count() > 1)
-        assert not g.player.process and not h.player.process
-        h.accept.click()
+        if url:
+            g.edit.setText(url)
+            g.watch_now.click()
+            wait("message and invitation", lambda: h.invite.isVisible() and h.messages.count() > 1)
+            assert not g.player.process and not h.player.process
+            h.accept.click()
+        else:
+            from unittest.mock import patch
+            from PySide6.QtWidgets import QFileDialog
+            path = folder / "Тест со звёздами.mp4"
+            test_movie(path)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                assert g._local_movie()
+                wait("local file invitation", h.invite.isVisible)
+                assert not g.player.process and not h.player.process
+                h.accept.click()
         wait("both playing", lambda: all(w.room.last and w.room.last.playing for w in windows), 30)
         processes = [w.player.process for w in windows]
         h.play.click()
@@ -100,6 +122,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", action="store_true", help="use the packaged player")
     parser.add_argument("--direct", action="store_true", help="use a direct MP4 instead of an HTML page")
+    parser.add_argument("--local", action="store_true", help="use two local copies of a generated test pattern")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="marinremote-watch-", ignore_cleanup_errors=True) as tmp:
-        check(Path(tmp), DIRECT if args.direct else PAGE, args.dist)
+        check(Path(tmp), None if args.local else DIRECT if args.direct else PAGE, args.dist)

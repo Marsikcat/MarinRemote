@@ -71,7 +71,12 @@ internal sealed class MarinPlayer {
         Quit();
     }
 
-    static bool Allowed(string url) {
+    Uri localVideo;
+    bool Allowed(string url) {
+        if (localVideo != null) {
+            Uri requested;
+            return Uri.TryCreate(url, UriKind.Absolute, out requested) && requested == localVideo;
+        }
         Uri uri;
         if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || uri.Scheme != "https"
             || !uri.IsDefaultPort || uri.UserInfo != "" || uri.IsLoopback
@@ -112,7 +117,7 @@ internal sealed class MarinPlayer {
                 Send(new { kind = "loading" });
             };
             web.SourceChanged += (s, e) => {
-                if (Allowed(web.Source)) Send(new { kind = "domain", domain = new Uri(web.Source).IdnHost });
+                if (localVideo == null && Allowed(web.Source)) Send(new { kind = "domain", domain = new Uri(web.Source).IdnHost });
             };
             web.NavigationCompleted += (s, e) => Send(new { kind = e.IsSuccess ? "loaded" : "failed" });
             web.FrameCreated += (s, e) => Frame(e.Frame);
@@ -167,6 +172,14 @@ internal sealed class MarinPlayer {
         if (exiting) return;
         var m = json.Deserialize<Dictionary<string, object>>(line);
         switch (m["kind"] as string) {
+            case "local":
+                Uri item;
+                if (Uri.TryCreate(m["url"] as string, UriKind.Absolute, out item) &&
+                    item.IsFile && !item.IsUnc && File.Exists(item.LocalPath)) {
+                    localVideo = item;
+                    web.Navigate(item.AbsoluteUri);
+                } else Send(new { kind = "failed" });
+                break;
             case "open":
                 var url = m["url"] as string;
                 if (Allowed(url)) web.Navigate(url);

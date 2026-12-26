@@ -111,6 +111,24 @@ def slow(monkeypatch):
     monkeypatch.setattr(T, "_write_hash", write)
 
 
+def test_live_folder_sync_nested_updates_and_no_deletes(pair):
+    from marinremote.viewer.sync import Sync
+    _, fc = pair.connect()
+    source = make_file(pair.here / "docs" / "sample", 2000)
+    target = pair.root / "docs" / "sample"
+    job = Sync(fc, pair.here, "home")
+    try:
+        until(lambda: target.exists() and sha(target) == sha(source), 20)
+        source.write_bytes(b"changed")
+        until(lambda: target.read_bytes() == b"changed", 20)
+        source.unlink()
+        until(lambda: "0 из 0" in job.status, 10)
+        assert target.read_bytes() == b"changed"
+        assert not (target.parent / "sample (1)").exists()
+    finally:
+        job.stop()
+
+
 def test_folder_requests(pair):
     s, fc = pair.connect()
     make_file(pair.root / "docs" / "a.bin", 10)

@@ -13,6 +13,8 @@ from collections import deque
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QImage
 
+from ..media import open_decoder
+
 BACKLOG = 90            # frames waiting: hopelessly behind, start over at a keyframe
 
 
@@ -28,6 +30,10 @@ class Decoder(QObject):
         self.decoded = 0            # in total, for the frame rate
         self.shown_in_seg = 0       # pictures handed out in the current segment (for acks)
         self.decode_ms = 0.0
+        self.hardware = True
+        self.accelerated = False
+        self.failed_hw = set()
+        self.fallback = None
         self._q = deque()
         self._cv = threading.Condition()
         self._stopped = False
@@ -68,7 +74,6 @@ class Decoder(QObject):
 
     def _run(self):
         import av
-        from av.codec.context import Flags
         from av.video.reformatter import VideoReformatter
         reformatter = VideoReformatter()
         ctx = None
@@ -86,8 +91,8 @@ class Decoder(QObject):
                     # a new segment: a fresh decoder, nothing carried over from the old picture
                     self._seg = seg
                     self.shown_in_seg = 0
-                    ctx = av.CodecContext.create("h264", "r")
-                    ctx.flags |= Flags.low_delay
+                    codec = seg[2] if isinstance(seg, tuple) else "h264"
+                    ctx, self.accelerated = open_decoder(codec, self.hardware and codec not in self.failed_hw)
                     need_key = True
                 if need_key and not key:
                     continue
@@ -95,10 +100,25 @@ class Decoder(QObject):
                 t0 = time.perf_counter()
                 try:
                     frames = ctx.decode(av.Packet(data))
-                except av.error.FFmpegError:
-                    need_key = True
-                    self._ask()
-                    continue
+                except (av.error.FFmpegError, RuntimeError, ValueError):
+                    if self.accelerated:
+                        self.failed_hw.add(codec)
+                        ctx, self.accelerated = open_decoder(codec, False)
+                        if key:
+                            try:
+                                frames = ctx.decode(av.Packet(data))
+                            except av.error.FFmpegError:
+                                frames = []
+                        else:
+                            frames = []
+                    else:
+                        if codec != "h264" and self.fallback:
+                            self.fallback()
+                        frames = []
+                    if not frames:
+                        need_key = True
+                        self._ask()
+                        continue
                 self.decode_ms = self.decode_ms * 0.9 + (time.perf_counter() - t0) * 100
                 for frame in frames:
                     self.decoded += 1
