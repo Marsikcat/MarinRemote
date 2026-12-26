@@ -23,7 +23,7 @@ MAX_HEADER = 4096
 # A chat is a separate, attended session. It is never offered by pairing or desktop defaults.
 RIGHTS = ("view", "control", "files", "clipboard", "audio")
 CAPS = ("hevc", "av1", "audio.opus", "clip.png", "watch.group", "watch.voice", "watch.file",
-        "monitor.start", "metrics", "files.rate", "link.stats", "watch.policy")
+        "monitor.start", "metrics", "files.rate", "link.stats", "watch.policy", "sync.guard")
 
 
 def capabilities(value):

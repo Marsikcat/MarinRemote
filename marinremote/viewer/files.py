@@ -42,6 +42,8 @@ class Transfer:
         self.done = 0                       # bytes of the file in place on the receiving end
         self.offset = 0
         self.error = ""
+        self.error_code = ""
+        self.expected = self.revision = None
         self.result_name = ""
         self.speed = Speed()
         self.sha_remote = None
@@ -52,7 +54,7 @@ class Transfer:
 
     def record(self):
         return {"x": self.x, "kind": self.kind, "name": self.name, "local": self.local, "remote": self.remote,
-                "size": self.size, "mtime": self.mtime}
+                "size": self.size, "mtime": self.mtime, "expected": self.expected}
 
 
 class FileClient:
@@ -82,6 +84,7 @@ class FileClient:
                              rec.get("mtime", 0), rec["x"])
             except KeyError:
                 continue
+            t.expected = rec.get("expected")
             t.state = "interrupted"
             t.error = "прервано в прошлый раз"
             self.transfers[t.x] = t
@@ -152,12 +155,14 @@ class FileClient:
             tr.task = self.net.spawn(self._send(tr))
         elif t == "xfer.done":
             tr.sha_remote = str(msg.get("sha256", "")).lower()
+            tr.revision = msg.get("revision")
             tr.result_name = msg.get("name") or ""
             if tr.kind == "put":
                 self._finished(tr)
             else:
                 self._finish_get(tr)
         elif t == "xfer.error":
+            tr.error_code = msg.get("code", "")
             if msg.get("code") == "changed" and not tr.restarted:
                 tr.restarted = True              # the file there changed: start it over
                 self._discard_part(tr)
@@ -216,10 +221,11 @@ class FileClient:
         self._add(t)
         return t
 
-    def upload(self, local_path, remote_folder, overwrite=False):
+    def upload(self, local_path, remote_folder, overwrite=False, *, expected=None):
         st = os.stat(local_path)
         t = Transfer("put", os.path.basename(local_path), local_path, remote_folder, st.st_size, int(st.st_mtime))
         t.overwrite = overwrite
+        t.expected = expected
         self._add(t)
         return t
 
@@ -273,6 +279,7 @@ class FileClient:
                 self._begin(t)
 
     def _begin(self, t):
+        t.error_code, t.revision = "", None
         t.state, t.error, t.complete, t.sha_remote, t.sha_local = "starting", "", False, None, None
         if t.kind == "get":
             t.offset = self._prepare_part(t)
@@ -286,8 +293,13 @@ class FileClient:
                 return self._failed(t, f"файл недоступен: {e}")
             if (st.st_size, int(st.st_mtime)) != (t.size, t.mtime):
                 t.size, t.mtime = st.st_size, int(st.st_mtime)
-            self.session.post({"t": "put", "x": t.x, "path": join(t.remote, t.name), "size": t.size,
-                               "mtime": t.mtime, "overwrite": getattr(t, "overwrite", False)})
+            msg = {"t": "put", "x": t.x, "path": join(t.remote, t.name), "size": t.size,
+                   "mtime": t.mtime, "overwrite": getattr(t, "overwrite", False)}
+            if t.expected is not None:
+                if "sync.guard" not in self.session.caps:
+                    return self._failed(t, "обновите удалённый MarinRemote для защиты от замены")
+                msg.update(if_match=t.expected, overwrite=False)
+            self.session.post(msg)
 
     async def _send(self, t):
         h = hashlib.sha256()

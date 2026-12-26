@@ -1,4 +1,4 @@
-# Сенсорный клиент MarinRemote 0.9.0
+# Сенсорный клиент MarinRemote 1.0.0
 
 Экспериментальный клиент для Android ARM64. Он запускается через Termux и Debian.
 Страница управления открывается в браузере телефона и общается только с локальным
@@ -7,7 +7,7 @@
 
 ## Первый запуск
 
-Скопируйте `MarinRemote-Android-0.9.0.pyz` в папку Download телефона. Установите
+Скопируйте `MarinRemote-Android-1.0.0.pyz` в папку Download телефона. Установите
 Termux и в его терминале выполните команды ниже. Для доступа к Download разрешите
 Termux доступ к хранилищу. Копия пакета в домашней папке позволит запускать клиент
 без постоянного подключения всей папки загрузок.
@@ -15,7 +15,7 @@ Termux доступ к хранилищу. Копия пакета в домаш
 ```sh
 termux-setup-storage
 pkg install proot-distro
-cp ~/storage/downloads/MarinRemote-Android-0.9.0.pyz ~/MarinRemote.pyz
+cp ~/storage/downloads/MarinRemote-Android-1.0.0.pyz ~/MarinRemote.pyz
 proot-distro install --name marin debian:bookworm
 proot-distro login --bind "$HOME/MarinRemote.pyz:/root/MarinRemote.pyz" marin
 ```

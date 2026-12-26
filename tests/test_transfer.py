@@ -129,6 +129,51 @@ def test_live_folder_sync_nested_updates_and_no_deletes(pair):
         job.stop()
 
 
+def test_guarded_sync_skips_preexisting_and_continues(pair):
+    from marinremote.viewer.sync import Sync
+    _, fc = pair.connect()
+    existing = make_file(pair.root / "keep", 123)
+    original = existing.read_bytes()
+    make_file(pair.here / "keep", 456)
+    fresh = make_file(pair.here / "new", 40)
+    job = Sync(fc, pair.here, "home")
+    try:
+        until(lambda: "1 из 2" in job.status and len(job.conflicts) == 1, 15)
+        assert existing.read_bytes() == original
+        assert (pair.root / "new").read_bytes() == fresh.read_bytes()
+        assert {p.name for p in pair.root.iterdir()} == {"keep", "new"}
+    finally:
+        job.stop()
+
+
+def test_guarded_put_checks_again_after_bytes_arrive(pair, monkeypatch):
+    session, fc = pair.connect()
+    source = make_file(pair.here / "notes", 128)
+    dest = pair.root / "notes"
+    first = fc.upload(str(source), "home", expected="absent")
+    until(lambda: first.state == "done")
+    assert len(first.revision) == 64
+    finish = FilesService._finish_put
+
+    def edit_during_upload(svc, s, p):
+        if p.complete and p.sha_sender:
+            dest.write_bytes(b"edited on the other PC")
+        finish(svc, s, p)
+
+    monkeypatch.setattr(FilesService, "_finish_put", edit_during_upload)
+    source.write_bytes(b"local update")
+    t = fc.upload(str(source), "home", expected=first.revision)
+    until(lambda: t.state == "error")
+    assert t.done == len(b"local update") and t.error_code == "conflict"
+    assert dest.read_bytes() == b"edited on the other PC"
+    assert not list(pair.root.glob("*.mrpart"))
+    assert any(e["result"] == "conflict" for e in pair.events("file_put"))
+    session.caps = [cap for cap in session.caps if cap != "sync.guard"]
+    t = fc.upload(str(source), "home", expected=first.revision)
+    until(lambda: t.state == "error")
+    assert "обновите" in t.error and dest.read_bytes() == b"edited on the other PC"
+
+
 def test_file_rate_both_directions_across_reconnect(pair):
     session, files = pair.connect()
     files.set_rate(2)

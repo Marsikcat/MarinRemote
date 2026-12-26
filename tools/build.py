@@ -36,7 +36,7 @@ def write_version_info(ver):
   kids=[
     StringFileInfo([StringTable('041904B0', [
       StringStruct('CompanyName', 'Marsikcat'),
-      StringStruct('FileDescription', 'MarinRemote — удалённый доступ к ПК без серверов'),
+      StringStruct('FileDescription', 'MarinRemote – удалённый доступ к ПК без серверов'),
       StringStruct('FileVersion', '{ver}'),
       StringStruct('InternalName', 'MarinRemote'),
       StringStruct('LegalCopyright', 'github.com/Marsikcat/MarinRemote'),

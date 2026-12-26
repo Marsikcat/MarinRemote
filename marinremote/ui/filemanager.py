@@ -234,12 +234,26 @@ class FileManager(QWidget):
             QMessageBox.information(self, "Синхронизация", "Откройте обе папки.")
             return
         question = (f"Из папки {self.local_dir}\nв папку {self.remote_dir} на другом ПК.\n\n"
-                    "Скопировать все файлы и автоматически отправлять изменения, пока открыто окно? "
-                    "Совпадающие имена будут перезаписаны. Удаления не передаются.")
-        if QMessageBox.question(self, "Синхронизация папок", question,
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    "Отправлять новые и изменённые файлы, пока открыто окно? Удаления не передаются.")
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle("Синхронизация папок")
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setText(question)
+        guard = prompt.addButton("С защитой", QMessageBox.AcceptRole)
+        replace = prompt.addButton("Заменять файлы", QMessageBox.DestructiveRole)
+        cancel = prompt.addButton("Отмена", QMessageBox.RejectRole)
+        supported = "sync.guard" in self.files.session.caps
+        guard.setEnabled(supported)
+        prompt.setDefaultButton(guard if supported else cancel)
+        prompt.setEscapeButton(cancel)
+        hint = ("С защитой пропускаются уже существующие файлы и файлы, изменённые на другом ПК."
+                if supported else "Для защиты от замены обновите удалённый MarinRemote до 1.0.0.")
+        prompt.setInformativeText(hint + "\n«Заменять файлы» перезапишет одноимённые файлы на другом ПК.")
+        prompt.exec()
+        choice = prompt.clickedButton()
+        if choice is not replace and not (supported and choice is guard):
             return
-        self.sync = Sync(self.files, self.local_dir, self.remote_dir)
+        self.sync = Sync(self.files, self.local_dir, self.remote_dir, overwrite=choice is replace)
         self.sync_btn.setText("Остановить")
         self.sync_btn.setToolTip(question)
 
@@ -454,10 +468,11 @@ class FileManager(QWidget):
             item = self.table.item(row, 4)
             if item.text() != text:
                 item.setText(text)
+                item.setToolTip(text)
                 if t.state == "done" and t.kind == "get":
                     refresh_local = True
             act = self.table.cellWidget(row, 5)
-            if t.state in ("done", "cancelled"):
+            if t.state in ("done", "cancelled") or t.error_code == "conflict":
                 if act is not None:
                     self.table.removeCellWidget(row, 5)
             elif act is not None:

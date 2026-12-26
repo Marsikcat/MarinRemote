@@ -182,6 +182,68 @@ def test_two_simultaneous_monitors_and_diagnostics(tmp_path):
         shutdown(core, nodes)
 
 
+def test_selected_apps_pcm_over_quic_until_source_closes(tmp_path, monkeypatch):
+    """Synthetic helper pipes and a memory-only speaker. Real Opus and QUIC."""
+    import io
+    import threading
+
+    import av
+    import numpy as np
+
+    from marinremote import appaudio
+
+    apps = (appaudio.Application(41, 101, "Film.exe"), appaudio.Application(43, 102, "Game.exe"))
+    calls, heard, errors = [], [], []
+    ended = threading.Event()
+    pcm = np.zeros((audio.SAMPLES, 2), dtype=np.int16)
+    pcm[120:240, :] = 7000
+
+    class Pipe:
+        def read(self, size):
+            assert size == pcm.nbytes
+            return b"" if ended.wait(.02) else pcm.tobytes()
+
+        def close(self):
+            ended.set()
+
+    def launch(args, **kw):
+        calls.append(args[1:])
+        return Obj(stdin=io.BytesIO(), stdout=Pipe(), poll=lambda: 3 if ended.is_set() else None,
+                   terminate=ended.set, wait=lambda timeout: 3)
+
+    async def choose(self, request):
+        return dict(allow=True, rights=request["want"], audio_apps=apps, remember="contact")
+
+    monkeypatch.setattr(Allow, "ask", choose)
+    monkeypatch.setattr(appaudio, "supported", lambda: True)
+    monkeypatch.setattr(appaudio, "subprocess", Obj(Popen=launch, PIPE=1, DEVNULL=2, CREATE_NO_WINDOW=0))
+    monkeypatch.setattr(appaudio, "tie_to_us", lambda p: None)
+    monkeypatch.setattr(audio.Capture, "start", lambda self: errors.append("desktop"))
+    monkeypatch.setattr(audio.Playback, "start", lambda self: self)
+    monkeypatch.setattr(audio.Playback, "feed", lambda self, body: heard.append(body))
+    ps, nodes, core, target, bridge = pair(tmp_path)
+    svc = AudioService(core)
+    core.services.append(svc)
+    session = ViewerSession(nodes[1], target, ["view", "audio"], "guest")
+    client = audio.AudioClient(session, errors.append)
+    client.enabled = True
+    try:
+        session.start()
+        wait(lambda: len(heard) >= 3)
+        assert calls == [["41:101", "43:102"]]
+        assert "audio" not in ps[0]["trusted"][nodes[1].id]["rights"]
+        decoder = audio.decode_context()
+        frames = [frame for data in heard[:3] for frame in decoder.decode(av.Packet(audio.unpack(data)[2]))]
+        assert max(float(np.max(np.abs(f.to_ndarray()))) for f in frames) > .01
+        ended.set()
+        wait(lambda: core.sessions[session.sid].audio_apps == ())
+        assert not errors and not svc.sources and session.state == "connected"
+    finally:
+        ended.set()
+        session.stop()
+        shutdown(core, nodes)
+
+
 def test_image_stream_and_desktop_audio(tmp_path, monkeypatch):
     ps, nodes, core, target, bridge = pair(tmp_path)
     incoming, outgoing, voice = [], [], []

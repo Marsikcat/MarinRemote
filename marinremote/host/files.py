@@ -9,7 +9,9 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import time
 
 from .. import protocol as P
@@ -21,11 +23,33 @@ from .fs import FsError, Roots, check_name, drive_mask, drive_roots
 MAX_ACTIVE = 8          # transfers at once per session
 
 
+def _revision(path):
+    """Optimistic version of a regular file. Never follow a final junction or symlink."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError as exc:
+        raise FsError("io", "не удалось проверить файл назначения") from exc
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise FsError("conflict", "путь назначения занят папкой или ссылкой")
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return hashlib.sha256(repr(identity).encode("ascii")).hexdigest()
+
+
+def _check_destination(path, expected):
+    if not isinstance(expected, str) or not re.fullmatch(r"absent|[0-9a-f]{64}", expected):
+        raise FsError("bad_path", "неверная версия файла")
+    if _revision(path) != expected:
+        raise FsError("conflict", "файл уже существует или изменён на другом ПК")
+
+
 class _Put:
-    def __init__(self, x, vpath, folder, name, root, temp, f, size, mtime, overwrite, offset):
+    def __init__(self, x, vpath, folder, name, root, temp, f, size, mtime, overwrite, offset, expected=None):
         self.x, self.vpath, self.folder, self.name, self.root = x, vpath, folder, name, root
         self.temp, self.f, self.size, self.mtime = temp, f, size, mtime
         self.overwrite, self.offset = overwrite, offset
+        self.expected = expected
         self.sha_sender = None
         self.sha_here = None
         self.complete = False
@@ -175,6 +199,9 @@ class FilesService(Service):
             roots = self.roots()
             folder, name, root = await asyncio.to_thread(roots.resolve_new, vpath)
             check_name(name)
+            expected = msg.get("if_match")
+            if "if_match" in msg:
+                await asyncio.to_thread(_check_destination, os.path.join(folder, name), expected)
             await asyncio.to_thread(_sweep_parts, folder)
             temp = host_temp_name(s.key, name, size, mtime)
             f, temp_final = await asyncio.to_thread(roots.open_write, folder, temp, root, True)
@@ -187,7 +214,7 @@ class FilesService(Service):
                 f.close()
                 raise FsError("space", "на удалённом ПК не хватает места")
             self.puts[(s.sid, x)] = _Put(x, vpath, folder, name, root, temp_final, f, size, mtime,
-                                         bool(msg.get("overwrite")), have)
+                                         bool(msg.get("overwrite")), have, expected)
             s.post({"t": "put.ok", "x": x, "offset": have})
         except FsError as e:
             s.post({"t": "xfer.error", "x": x, "code": e.code, "msg": e.message})
@@ -231,15 +258,28 @@ class FilesService(Service):
             return
         try:
             self.roots().checked(p.folder, p.root)
-            target = p.name if p.overwrite else unique_name(p.folder, p.name)
+            target = p.name if p.overwrite or p.expected is not None else unique_name(p.folder, p.name)
             final = os.path.join(p.folder, target)
-            os.replace(p.temp, final)
+            result = {"t": "xfer.done", "x": p.x, "sha256": p.sha_here, "name": target}
+            if p.expected is not None:
+                # The verified temp file keeps its ID and write time across the rename.
+                result["revision"] = _revision(p.temp)
+                _check_destination(final, p.expected)
+            replace = p.overwrite if p.expected is None else p.expected != "absent"
+            if replace:
+                os.replace(p.temp, final)
+            else:
+                # Windows rename fails if the name was taken between checking and moving.
+                os.rename(p.temp, final)
             _unhide(final)
         except (FsError, OSError) as e:
-            s.post({"t": "xfer.error", "x": p.x, "code": "io", "msg": str(getattr(e, "message", e))})
-            self.core.journal.write("file_put", s.key, name=s.name, path=p.vpath, size=p.size, result="io")
+            code = "conflict" if isinstance(e, FileExistsError) else getattr(e, "code", "io")
+            if code == "conflict":
+                _remove(p.temp)
+            s.post({"t": "xfer.error", "x": p.x, "code": code, "msg": str(getattr(e, "message", e))})
+            self.core.journal.write("file_put", s.key, name=s.name, path=p.vpath, size=p.size, result=code)
             return
-        s.post({"t": "xfer.done", "x": p.x, "sha256": p.sha_here, "name": target})
+        s.post(result)
         self.core.journal.write("file_put", s.key, name=s.name, path=p.vpath.rsplit("/", 1)[0] + "/" + target,
                                 size=p.size, sha256=p.sha_here, offset=p.offset or None, result="ok")
 

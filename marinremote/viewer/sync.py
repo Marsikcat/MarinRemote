@@ -29,8 +29,10 @@ def snapshot(folder):
 
 
 class Sync:
-    def __init__(self, client, local, remote):
+    def __init__(self, client, local, remote, *, overwrite=False):
         self.client, self.local, self.remote = client, Path(local), remote
+        self.overwrite = overwrite
+        self.conflicts = set()
         self.status = "Подготовка…"
         self.stopped = False
         self.active = None
@@ -48,11 +50,14 @@ class Sync:
 
     async def run(self):
         previous, sent, made = {}, {}, set()
+        revisions = {}
         try:
+            if not self.overwrite and "sync.guard" not in self.client.session.caps:
+                raise ValueError("Для защиты от замены обновите удалённый MarinRemote.")
             while self.allowed():
                 current = await asyncio.to_thread(snapshot, self.local)
                 for rel, stamp in current.items():
-                    if previous.get(rel) != stamp or sent.get(rel) == stamp:
+                    if rel in self.conflicts or previous.get(rel) != stamp or sent.get(rel) == stamp:
                         continue
                     parent = self.remote
                     for part in rel.parent.parts:
@@ -72,19 +77,33 @@ class Sync:
                     path = self.local / rel
                     if not path.resolve().is_relative_to(self.local.resolve()):
                         continue
-                    transfer = self.client.upload(str(path), parent, overwrite=True)
+                    expected = None if self.overwrite else revisions.get(rel, "absent")
+                    transfer = self.client.upload(str(path), parent, overwrite=self.overwrite, expected=expected)
                     self.active = transfer
                     while transfer.state not in ("done", "cancelled", "error", "interrupted"):
                         await asyncio.sleep(.2)
                         if not self.allowed():
                             return
+                    if transfer.state == "error" and transfer.error_code == "conflict":
+                        self.conflicts.add(rel)
+                        sent.pop(rel, None)
+                        self.active = None
+                        continue
                     if transfer.state != "done":
                         raise ValueError("Передача прервана. Проверьте очередь файлов.")
                     self.active = None
+                    if not self.overwrite:
+                        if not isinstance(transfer.revision, str) or len(transfer.revision) != 64:
+                            raise ValueError("Удалённый ПК не подтвердил версию файла. Задание остановлено.")
+                        revisions[rel] = transfer.revision
                     sent[rel] = stamp
                 sent = {path: value for path, value in sent.items() if path in current}
+                revisions = {path: value for path, value in revisions.items() if path in current}
+                self.conflicts.intersection_update(current)
                 previous = current
                 self.status = f"Синхронизация · {len(sent)} из {len(current)}"
+                if self.conflicts:
+                    self.status += f" · Пропущено из-за конфликтов: {len(self.conflicts)}"
                 await asyncio.sleep(4)
         except (ValueError, OSError, TimeoutError) as exc:
             self.status = str(exc) or "Нет ответа от удалённой папки"
